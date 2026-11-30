@@ -169,7 +169,14 @@ export function AlphaScatterPlot({
             stroke = '#fb7185';
           }
 
-          const radius = t.signal ? 8 : 5.5;
+          const radius = t.signal ? 8 : 5;
+          const showLabel =
+            tickers.length <= 16 ||
+            Boolean(t.signal) ||
+            isSelected ||
+            isVetoed ||
+            t.rvol >= 1.8 ||
+            Math.abs(t.zScore) >= 1.5;
 
           return (
             <g
@@ -196,14 +203,16 @@ export function AlphaScatterPlot({
                 stroke={stroke}
                 strokeWidth="1.5"
               />
-              <text
-                x={cx}
-                y={cy - radius - 4}
-                textAnchor="middle"
-                className="fill-slate-300 text-[9px] font-mono font-medium"
-              >
-                {t.symbol}
-              </text>
+              {showLabel && (
+                <text
+                  x={cx}
+                  y={cy - radius - 4}
+                  textAnchor="middle"
+                  className="fill-slate-300 text-[9px] font-mono font-medium"
+                >
+                  {t.symbol}
+                </text>
+              )}
             </g>
           );
         })}

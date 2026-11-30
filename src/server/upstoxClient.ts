@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { NIFTY_50_UNIVERSE } from './niftyUniverse.ts';
 
 /**
  * Upstox API v2 / v3 Official NSE_EQ ISIN Instrument Registry & REST / WebSocket Client
@@ -165,20 +166,10 @@ export async function requestUpstoxAccessTokenViaNotifier(): Promise<{
 }
 
 export const UPSTOX_NSE_ISIN_MAP: Record<string, string> = {
-  RELIANCE: 'NSE_EQ|INE002A01018',
-  HDFCBANK: 'NSE_EQ|INE040A01034',
-  ICICIBANK: 'NSE_EQ|INE090A01021',
-  INFY: 'NSE_EQ|INE009A01021',
-  TCS: 'NSE_EQ|INE467B01029',
-  SBIN: 'NSE_EQ|INE062A01020',
-  AXISBANK: 'NSE_EQ|INE238A01034',
-  LT: 'NSE_EQ|INE018A01030',
-  BHARTIARTL: 'NSE_EQ|INE397D01024',
+  ...Object.fromEntries(NIFTY_50_UNIVERSE.map((item) => [item.symbol, item.instrumentKey])),
   TATAMOTORS: 'NSE_EQ|INE155A01022',
-  WIPRO: 'NSE_EQ|INE075A01022',
-  HINDUNILVR: 'NSE_EQ|INE030A01027',
-  SUNPHARMA: 'NSE_EQ|INE044A01036',
-  ITC: 'NSE_EQ|INE154A01025',
+  HEROMOTOCO: 'NSE_EQ|INE158A01026',
+  INDUSINDBK: 'NSE_EQ|INE095A01012',
 };
 
 export function resolveUpstoxInstrumentKey(symbol: string): string {
@@ -415,63 +406,78 @@ export async function fetchUpstoxNseQuotes(
     };
   }
 
-  const keys = symbols.map(resolveUpstoxInstrumentKey);
-  const url = `https://api.upstox.com/v2/market-quote/quotes?instrument_key=${encodeURIComponent(
-    keys.join(',')
-  )}`;
+  const chunkSize = 25;
+  const chunks: string[][] = [];
+  for (let i = 0; i < symbols.length; i += chunkSize) {
+    chunks.push(symbols.slice(i, i + chunkSize));
+  }
 
   try {
-    const resp = await fetch(url, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Accept: 'application/json',
-      },
-      signal: AbortSignal.timeout(7000),
-    });
+    const chunkResults = await Promise.all(
+      chunks.map(async (chunkSymbols) => {
+        const keys = chunkSymbols.map(resolveUpstoxInstrumentKey);
+        const url = `https://api.upstox.com/v2/market-quote/quotes?instrument_key=${encodeURIComponent(
+          keys.join(',')
+        )}`;
+        const resp = await fetch(url, {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: 'application/json',
+          },
+          signal: AbortSignal.timeout(7000),
+        });
 
-    const json = (await resp.json()) as {
-      status?: string;
-      data?: Record<
-        string,
-        {
-          last_price?: number;
-          average_price?: number;
-          volume?: number;
-          ohlc?: { open?: number; high?: number; low?: number; close?: number };
+        const json = (await resp.json()) as {
+          status?: string;
+          data?: Record<
+            string,
+            {
+              last_price?: number;
+              average_price?: number;
+              volume?: number;
+              ohlc?: { open?: number; high?: number; low?: number; close?: number };
+            }
+          >;
+          errors?: Array<{ message?: string }>;
+        };
+
+        if (!resp.ok || json.status === 'error' || !json.data) {
+          return {
+            ok: false as const,
+            quotes: [] as UpstoxQuoteResult[],
+            error: json.errors?.[0]?.message || `Upstox quotes HTTP ${resp.status}`,
+          };
         }
-      >;
-      errors?: Array<{ message?: string }>;
-    };
 
-    if (!resp.ok || json.status === 'error' || !json.data) {
-      return {
-        ok: false,
-        quotes: [],
-        error: json.errors?.[0]?.message || `Upstox quotes HTTP ${resp.status}`,
-      };
+        const out: UpstoxQuoteResult[] = [];
+        for (const sym of chunkSymbols) {
+          const ikey = resolveUpstoxInstrumentKey(sym);
+          const entry =
+            json.data[ikey] || json.data[`NSE_EQ:${sym}`] || json.data[ikey.replace('|', ':')];
+          if (!entry || !entry.last_price) continue;
+          out.push({
+            symbol: sym,
+            instrumentKey: ikey,
+            ltp: Number(entry.last_price),
+            open: Number(entry.ohlc?.open ?? entry.last_price),
+            high: Number(entry.ohlc?.high ?? entry.last_price),
+            low: Number(entry.ohlc?.low ?? entry.last_price),
+            prevClose: Number(entry.ohlc?.close ?? entry.last_price),
+            volume: Number(entry.volume ?? 0),
+            vwap: Number(entry.average_price ?? entry.last_price),
+          });
+        }
+        return { ok: true as const, quotes: out };
+      })
+    );
+
+    const allQuotes = chunkResults.flatMap((r) => r.quotes);
+    const failed = chunkResults.find((r) => !r.ok);
+    if (allQuotes.length === 0 && failed) {
+      return { ok: false, quotes: [], error: failed.error };
     }
-
-    const quotes: UpstoxQuoteResult[] = [];
-    for (const sym of symbols) {
-      const ikey = resolveUpstoxInstrumentKey(sym);
-      const entry =
-        json.data[ikey] || json.data[`NSE_EQ:${sym}`] || json.data[ikey.replace('|', ':')];
-      if (!entry || !entry.last_price) continue;
-      quotes.push({
-        symbol: sym,
-        instrumentKey: ikey,
-        ltp: Number(entry.last_price),
-        open: Number(entry.ohlc?.open ?? entry.last_price),
-        high: Number(entry.ohlc?.high ?? entry.last_price),
-        low: Number(entry.ohlc?.low ?? entry.last_price),
-        prevClose: Number(entry.ohlc?.close ?? entry.last_price),
-        volume: Number(entry.volume ?? 0),
-        vwap: Number(entry.average_price ?? entry.last_price),
-      });
-    }
-
-    return { ok: true, quotes };
+    return { ok: true, quotes: allQuotes };
   } catch (err) {
     return {
       ok: false,

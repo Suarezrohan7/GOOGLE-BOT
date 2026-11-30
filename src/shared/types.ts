@@ -22,12 +22,15 @@ export type InstrumentType = 'EQUITY' | 'OPTION_CE' | 'OPTION_PE';
 
 export type SectorName =
   | 'Banking'
+  | 'Financials'
   | 'IT'
   | 'Energy'
   | 'Telecom'
   | 'Auto'
   | 'Pharma'
   | 'FMCG'
+  | 'Metals'
+  | 'Consumer'
   | 'CapitalGoods';
 
 export interface GuardrailsConfig {
@@ -92,6 +95,8 @@ export interface MarketTickerSnapshot {
   rvol: number;
   ema9: number;
   ema21: number;
+  orHigh?: number;
+  orLow?: number;
   signal: StrategyId | null;
   signalSide: OrderSide | null;
   signalConfidence: number;

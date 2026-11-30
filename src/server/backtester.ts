@@ -31,7 +31,7 @@ export async function runUpstoxHistoricalBacktest(
   const fromDateObj = new Date(Date.now() - (days + 25) * 24 * 60 * 60 * 1000);
   const fromDate = fromDateObj.toISOString().slice(0, 10);
 
-  const symbols = ['ITC', 'SBIN', 'TATAMOTORS', 'AXISBANK', 'ICICIBANK', 'RELIANCE'];
+  const symbols = ['ITC', 'SBIN', 'TMPV', 'AXISBANK', 'ICICIBANK', 'RELIANCE'];
   const symbolCandles: Record<
     string,
     Array<{ date: string; open: number; high: number; low: number; close: number; volume: number }>

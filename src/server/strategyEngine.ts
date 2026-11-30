@@ -44,27 +44,10 @@ import {
 } from './upstoxClient.ts';
 import { pollTelegramCommands, sendTelegramAlert } from './telegramBot.ts';
 import { getCachedMarketNewsDigest, refreshMarketNewsDigest } from './newsFeed.ts';
+import { NIFTY_50_UNIVERSE, NIFTY_SECTOR_PAIRS } from './niftyUniverse.ts';
+import { runTimeMachineGate } from './timeMachine.ts';
 
-interface StockMeta {
-  symbol: string;
-  name: string;
-  sector: SectorName;
-}
-
-const NSE_UNIVERSE: StockMeta[] = [
-  { symbol: 'RELIANCE', name: 'Reliance Industries', sector: 'Energy' },
-  { symbol: 'HDFCBANK', name: 'HDFC Bank Ltd', sector: 'Banking' },
-  { symbol: 'ICICIBANK', name: 'ICICI Bank Ltd', sector: 'Banking' },
-  { symbol: 'INFY', name: 'Infosys Ltd', sector: 'IT' },
-  { symbol: 'TCS', name: 'Tata Consultancy', sector: 'IT' },
-  { symbol: 'SBIN', name: 'State Bank of India', sector: 'Banking' },
-  { symbol: 'AXISBANK', name: 'Axis Bank Ltd', sector: 'Banking' },
-  { symbol: 'LT', name: 'Larsen & Toubro', sector: 'CapitalGoods' },
-  { symbol: 'BHARTIARTL', name: 'Bharti Airtel', sector: 'Telecom' },
-  { symbol: 'WIPRO', name: 'Wipro Limited', sector: 'IT' },
-  { symbol: 'SUNPHARMA', name: 'Sun Pharma Ind', sector: 'Pharma' },
-  { symbol: 'ITC', name: 'ITC Limited', sector: 'FMCG' },
-];
+const NSE_UNIVERSE = NIFTY_50_UNIVERSE;
 
 const DEFAULT_GUARDRAILS: GuardrailsConfig = {
   allocatedCapitalInr: 0,
@@ -87,9 +70,9 @@ const DEFAULT_GUARDRAILS: GuardrailsConfig = {
 const DEFAULT_STRATEGIES: StrategyConfig[] = [
   {
     id: 'ORB_VWAP',
-    name: 'ORB + VWAP Momentum',
+    name: '5m ORB + VWAP Momentum',
     description:
-      'Institutional VWAP + EMA trend continuation confirmed by relative volume >= 1.05x.',
+      'True 15-min Opening Range (09:15–09:30 IST) breakout confirmed by closed 5-min candle, VWAP, EMA9>EMA21 & Time Machine odds.',
     enabled: true,
     capitalWeightPct: 40,
     minConfidence: 62,
@@ -168,11 +151,30 @@ interface PersistedState {
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const STATE_FILE = path.join(DATA_DIR, 'bot-state.json');
 const TRADE_HISTORY_FILE = path.join(DATA_DIR, 'trade-history.jsonl');
+const AVG_VOLUME_CACHE_FILE = path.join(DATA_DIR, 'avg-volume-cache.json');
+
+interface FiveMinBar {
+  bucketMin: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+}
+
+interface OpeningRange {
+  istDate: string;
+  orHigh: number;
+  orLow: number;
+  orMid: number;
+}
 
 export class TradingEngine {
   private state: PersistedState;
   private priceHistories: Map<string, number[]> = new Map();
   private lastBarPushMs: Map<string, number> = new Map();
+  private fiveMinClosedBars: Map<string, FiveMinBar[]> = new Map();
+  private fiveMinCurrentBar: Map<string, FiveMinBar> = new Map();
+  private openingRanges: Map<string, OpeningRange> = new Map();
   private avgDailyVolumes: Map<string, number> = new Map();
   private warmedUpIstDate: string | null = null;
   private isWarmingUp = false;
@@ -487,58 +489,188 @@ export class TradingEngine {
     this.persistState();
   }
 
+  private parseIstDateAndMin(tsIso: string): { istDate: string; minOfDay: number } | null {
+    const ms = Date.parse(tsIso);
+    if (!Number.isFinite(ms)) return null;
+    const ist = new Date(ms + 330 * 60_000);
+    const y = ist.getUTCFullYear();
+    const m = String(ist.getUTCMonth() + 1).padStart(2, '0');
+    const d = String(ist.getUTCDate()).padStart(2, '0');
+    return {
+      istDate: `${y}-${m}-${d}`,
+      minOfDay: ist.getUTCHours() * 60 + ist.getUTCMinutes(),
+    };
+  }
+
+  private hydrateIntradayBarsFromCandles(
+    symbol: string,
+    istDateStr: string,
+    rawCandles: Array<[string, number, number, number, number, number, number]>
+  ): void {
+    const parsedBars: FiveMinBar[] = [];
+    for (const c of rawCandles) {
+      const parsed = this.parseIstDateAndMin(String(c[0]));
+      if (!parsed || parsed.istDate !== istDateStr) continue;
+      if (parsed.minOfDay < 555 || parsed.minOfDay > 925) continue;
+      const o = Number(c[1]);
+      const h = Number(c[2]);
+      const l = Number(c[3]);
+      const cl = Number(c[4]);
+      if (o <= 0 || h <= 0 || l <= 0 || cl <= 0) continue;
+      parsedBars.push({
+        bucketMin: Math.floor(parsed.minOfDay / 5) * 5,
+        open: o,
+        high: h,
+        low: l,
+        close: cl,
+      });
+    }
+    if (parsedBars.length === 0) return;
+    parsedBars.sort((a, b) => a.bucketMin - b.bucketMin);
+
+    // Upstox intraday endpoint returns completed + current forming bar; exclude current incomplete bucket from closed bars
+    const currentBucketMin = Math.floor(this.getIstClock().totalMins / 5) * 5;
+    const closed = parsedBars.filter((b) => b.bucketMin < currentBucketMin).slice(-78);
+    if (closed.length > 0) {
+      this.fiveMinClosedBars.set(symbol, closed);
+    }
+    const forming = parsedBars.find((b) => b.bucketMin === currentBucketMin);
+    if (forming) {
+      this.fiveMinCurrentBar.set(symbol, forming);
+    }
+
+    const orBars = parsedBars.filter((b) => b.bucketMin >= 555 && b.bucketMin < 570);
+    if (orBars.length > 0) {
+      const orHigh = round2(Math.max(...orBars.map((b) => b.high)));
+      const orLow = round2(Math.min(...orBars.map((b) => b.low)));
+      this.openingRanges.set(symbol, {
+        istDate: istDateStr,
+        orHigh,
+        orLow,
+        orMid: round2((orHigh + orLow) / 2),
+      });
+    }
+  }
+
   private async warmUpUniverseIfNeeded(istDateStr: string): Promise<void> {
     if (this.warmedUpIstDate === istDateStr || this.isWarmingUp || !getUpstoxAccessToken()) {
       return;
     }
     this.isWarmingUp = true;
     try {
+      // Load cached 10-day average daily volumes for today to avoid 50 REST calls on service restart
+      let cachedVolumesHit = false;
+      try {
+        if (fs.existsSync(AVG_VOLUME_CACHE_FILE)) {
+          const parsed = JSON.parse(fs.readFileSync(AVG_VOLUME_CACHE_FILE, 'utf-8')) as {
+            istDate?: string;
+            volumes?: Record<string, number>;
+          };
+          if (parsed?.istDate === istDateStr && parsed.volumes) {
+            for (const [sym, vol] of Object.entries(parsed.volumes)) {
+              if (Number(vol) > 0) this.avgDailyVolumes.set(sym, Number(vol));
+            }
+            if (this.avgDailyVolumes.size >= 35) {
+              cachedVolumesHit = true;
+            }
+          }
+        }
+      } catch {
+        // Ignore corrupt volume cache
+      }
+
       const toDate = istDateStr;
       const fromDt = new Date(Date.now() - 25 * 24 * 60 * 60 * 1000);
       const fromDate = fromDt.toISOString().slice(0, 10);
+      const clock = this.getIstClock();
+      const inIntradayHours = clock.totalMins >= 9 * 60 + 15 && clock.totalMins <= 15 * 60 + 35;
 
       let warmedCount = 0;
-      for (const meta of NSE_UNIVERSE) {
-        const daily = await fetchUpstoxHistoricalCandles(meta.symbol, 'days', 1, fromDate, toDate);
-        if (!daily.ok && daily.error && /401|token|unauthorized/i.test(daily.error)) {
-          break;
-        }
-        if (daily.ok && daily.candles.length > 0) {
-          const recentVols = daily.candles
-            .slice(0, 10)
-            .map((c) => Number(c[5] ?? 0))
-            .filter((v) => v > 0);
-          if (recentVols.length > 0) {
-            const avgVol = recentVols.reduce((a, b) => a + b, 0) / recentVols.length;
-            this.avgDailyVolumes.set(meta.symbol, avgVol);
-          }
-        }
+      let tokenAborted = false;
+      const batchSize = 5;
 
-        const intraday = await fetchUpstoxIntradayCandles(meta.symbol, 'minutes', 5);
-        if (intraday.ok && intraday.candles.length > 0) {
-          const closes = intraday.candles
-            .slice(0, 40)
-            .reverse()
-            .map((c) => Number(c[4] ?? 0))
-            .filter((c) => c > 0);
-          if (closes.length > 0) {
-            this.priceHistories.set(meta.symbol, closes);
-            this.lastBarPushMs.set(meta.symbol, Date.now());
-            warmedCount += 1;
-          }
-        } else if (daily.ok && daily.candles.length > 0 && !this.priceHistories.has(meta.symbol)) {
-          const dailyCloses = daily.candles
-            .slice(0, 25)
-            .reverse()
-            .map((c) => Number(c[4] ?? 0))
-            .filter((c) => c > 0);
-          if (dailyCloses.length > 0) {
-            this.priceHistories.set(meta.symbol, dailyCloses);
-            warmedCount += 1;
-          }
+      for (let i = 0; i < NSE_UNIVERSE.length; i += batchSize) {
+        if (tokenAborted) break;
+        const batch = NSE_UNIVERSE.slice(i, i + batchSize);
+        await Promise.all(
+          batch.map(async (meta) => {
+            if (tokenAborted) return;
+            if (!cachedVolumesHit || !this.avgDailyVolumes.has(meta.symbol)) {
+              const daily = await fetchUpstoxHistoricalCandles(
+                meta.symbol,
+                'days',
+                1,
+                fromDate,
+                toDate
+              );
+              if (!daily.ok && daily.error && /401|token|unauthorized/i.test(daily.error)) {
+                tokenAborted = true;
+                return;
+              }
+              if (daily.ok && daily.candles.length > 0) {
+                const recentVols = daily.candles
+                  .slice(0, 10)
+                  .map((c) => Number(c[5] ?? 0))
+                  .filter((v) => v > 0);
+                if (recentVols.length > 0) {
+                  const avgVol = recentVols.reduce((a, b) => a + b, 0) / recentVols.length;
+                  this.avgDailyVolumes.set(meta.symbol, avgVol);
+                }
+                if (!this.priceHistories.has(meta.symbol)) {
+                  const dailyCloses = daily.candles
+                    .slice(0, 25)
+                    .reverse()
+                    .map((c) => Number(c[4] ?? 0))
+                    .filter((c) => c > 0);
+                  if (dailyCloses.length > 0) {
+                    this.priceHistories.set(meta.symbol, dailyCloses);
+                  }
+                }
+                warmedCount += 1;
+              }
+            } else {
+              warmedCount += 1;
+            }
+
+            if (inIntradayHours) {
+              const intraday = await fetchUpstoxIntradayCandles(meta.symbol, 'minutes', 5);
+              if (intraday.ok && intraday.candles.length > 0) {
+                this.hydrateIntradayBarsFromCandles(meta.symbol, istDateStr, intraday.candles);
+                const closes = intraday.candles
+                  .slice(0, 40)
+                  .reverse()
+                  .map((c) => Number(c[4] ?? 0))
+                  .filter((c) => c > 0);
+                if (closes.length > 0) {
+                  this.priceHistories.set(meta.symbol, closes);
+                  this.lastBarPushMs.set(meta.symbol, Date.now());
+                }
+              }
+            }
+          })
+        );
+        if (i + batchSize < NSE_UNIVERSE.length && (!cachedVolumesHit || inIntradayHours)) {
+          await new Promise((r) => setTimeout(r, 120));
         }
       }
-      if (warmedCount >= 6) {
+
+      if (this.avgDailyVolumes.size >= 25) {
+        try {
+          if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+          fs.writeFileSync(
+            AVG_VOLUME_CACHE_FILE,
+            JSON.stringify({
+              istDate: istDateStr,
+              volumes: Object.fromEntries(this.avgDailyVolumes.entries()),
+            }),
+            'utf-8'
+          );
+        } catch {
+          // Non-fatal cache write
+        }
+      }
+
+      if (warmedCount >= 25 && !tokenAborted) {
         this.warmedUpIstDate = istDateStr;
       }
     } catch {
@@ -1373,6 +1505,51 @@ export class TradingEngine {
 
     const evalSeries = hist.length > 0 ? [...hist.slice(0, -1), nextLtp] : [nextLtp];
 
+    // Maintain live 5-minute OHLC bars & true 09:15–09:30 IST Opening Range
+    const clock = this.getIstClock();
+    if (clock.totalMins >= 9 * 60 + 15 && clock.totalMins <= 15 * 60 + 30) {
+      const bucketMin = Math.floor(clock.totalMins / 5) * 5;
+      const curBar = this.fiveMinCurrentBar.get(ticker.symbol);
+      if (!curBar || curBar.bucketMin !== bucketMin) {
+        if (curBar && curBar.bucketMin < bucketMin) {
+          const closedList = this.fiveMinClosedBars.get(ticker.symbol) ?? [];
+          closedList.push(curBar);
+          if (closedList.length > 80) closedList.shift();
+          this.fiveMinClosedBars.set(ticker.symbol, closedList);
+        }
+        this.fiveMinCurrentBar.set(ticker.symbol, {
+          bucketMin,
+          open: nextLtp,
+          high: nextLtp,
+          low: nextLtp,
+          close: nextLtp,
+        });
+      } else {
+        curBar.high = Math.max(curBar.high, nextLtp);
+        curBar.low = Math.min(curBar.low, nextLtp);
+        curBar.close = nextLtp;
+      }
+
+      if (bucketMin >= 9 * 60 + 15 && bucketMin < 9 * 60 + 30) {
+        const existingOr = this.openingRanges.get(ticker.symbol);
+        const orHigh =
+          existingOr && existingOr.istDate === clock.istDateStr
+            ? round2(Math.max(existingOr.orHigh, nextLtp))
+            : nextLtp;
+        const orLow =
+          existingOr && existingOr.istDate === clock.istDateStr
+            ? round2(Math.min(existingOr.orLow, nextLtp))
+            : nextLtp;
+        this.openingRanges.set(ticker.symbol, {
+          istDate: clock.istDateStr,
+          orHigh,
+          orLow,
+          orMid: round2((orHigh + orLow) / 2),
+        });
+      }
+    }
+
+    const activeOr = this.openingRanges.get(ticker.symbol);
     const updated = this.recomputeIndicators(
       {
         ...ticker,
@@ -1389,6 +1566,10 @@ export class TradingEngine {
               ? round2(ticker.vwap * 0.85 + nextLtp * 0.15)
               : nextLtp,
         rvol: computedRvol,
+        orHigh:
+          activeOr && activeOr.istDate === clock.istDateStr ? activeOr.orHigh : ticker.orHigh,
+        orLow:
+          activeOr && activeOr.istDate === clock.istDateStr ? activeOr.orLow : ticker.orLow,
         lastQuoteAt: new Date().toISOString(),
       },
       evalSeries
@@ -1453,18 +1634,40 @@ export class TradingEngine {
     let signalSide: OrderSide | null = null;
     let signalConfidence = 0;
 
+    const clock = this.getIstClock();
+    const inLiveNseWindow = clock.totalMins >= 9 * 60 + 15 && clock.totalMins <= 15 * 60 + 30;
+    const or = this.openingRanges.get(t.symbol);
+    const closedBars = this.fiveMinClosedBars.get(t.symbol) ?? [];
+    const lastClosedBar = closedBars.length > 0 ? closedBars[closedBars.length - 1] : null;
+
+    // During live NSE trading, ORB_VWAP requires completed 15m Opening Range (>=09:30 IST) AND a closed 5m candle above OR-High
+    const orbConfirmed = inLiveNseWindow
+      ? clock.totalMins >= 9 * 60 + 30 &&
+        Boolean(or && or.istDate === clock.istDateStr && or.orHigh > 0) &&
+        Boolean(lastClosedBar && or && lastClosedBar.close > or.orHigh * 1.0003) &&
+        Boolean(or && t.ltp >= or.orHigh)
+      : t.ltp >= (t.open > 0 ? t.open * 0.999 : t.prevClose);
+
     // STRICT LONG-ONLY (BUY entries only; never short sell)
     if (
+      orbConfirmed &&
       t.rvol >= 1.05 &&
       t.ltp > t.vwap &&
       t.ltp >= (t.open > 0 ? t.open * 0.999 : t.prevClose) &&
       t.ema9 >= t.ema21 &&
       t.rsi14 >= 51 &&
-      t.rsi14 <= 74
+      t.rsi14 <= 76
     ) {
       signal = 'ORB_VWAP';
       signalSide = 'BUY';
-      signalConfidence = Math.min(94, Math.round(62 + Math.max(0, t.rvol - 1.0) * 30));
+      const orbBreakBonus =
+        or && or.orHigh > 0 && t.ltp > or.orHigh
+          ? Math.min(8, Math.round(((t.ltp - or.orHigh) / or.orHigh) * 1200))
+          : 0;
+      signalConfidence = Math.min(
+        95,
+        Math.round(63 + Math.max(0, t.rvol - 1.0) * 28 + orbBreakBonus)
+      );
     } else if (
       (t.zScore <= -1.25 || (t.ltp < t.vwap * 0.992 && t.rsi14 <= 44)) &&
       t.rsi14 <= 46 &&
@@ -1475,15 +1678,7 @@ export class TradingEngine {
       signalSide = 'BUY';
       signalConfidence = Math.min(92, Math.round(58 + Math.max(0.5, Math.abs(t.zScore)) * 15));
     } else {
-      const pairMap: Record<string, string> = {
-        HDFCBANK: 'ICICIBANK',
-        ICICIBANK: 'HDFCBANK',
-        INFY: 'TCS',
-        TCS: 'INFY',
-        SBIN: 'AXISBANK',
-        AXISBANK: 'SBIN',
-      };
-      const peerSym = pairMap[t.symbol];
+      const peerSym = NIFTY_SECTOR_PAIRS[t.symbol];
       if (peerSym) {
         const peer = this.state.tickers.find((p) => p.symbol === peerSym);
         if (peer && peer.ltp > 0 && peer.changePct > -0.4 && t.rsi14 < 62) {
@@ -2212,6 +2407,9 @@ export class TradingEngine {
         this.state.dailyPnlInr = 0;
         this.state.consecutiveLosses = 0;
         this.state.cooldownUntil = null;
+        this.fiveMinClosedBars.clear();
+        this.fiveMinCurrentBar.clear();
+        this.openingRanges.clear();
         if (this.state.status === 'HALTED_DAILY_LOSS' || this.state.status === 'COOLDOWN') {
           this.state.status = getUpstoxAccessToken()
             ? 'AWAITING_MARKET_OPEN'
@@ -2400,6 +2598,10 @@ export class TradingEngine {
 
     // 1. Check NIFTY 50 Index Option Buying (BUY CE when bullish, BUY PE when bearish — NEVER Option Writing)
     if (this.state.guardrails.allowIndexOptions !== false) {
+      const liveTickersTotal = Math.max(12, this.state.tickers.filter((t) => t.ltp > 0).length);
+      const minBreadth = Math.max(5, Math.round(liveTickersTotal * 0.42));
+      const strongBreadth = Math.max(7, Math.round(liveTickersTotal * 0.58));
+
       const bearishBreadth = this.state.tickers.filter(
         (t) => t.ltp > 0 && t.ltp < t.vwap && t.ema9 < t.ema21
       ).length;
@@ -2408,9 +2610,9 @@ export class TradingEngine {
       ).length;
 
       let optionBias: 'CE' | 'PE' | null = null;
-      if (niftyChg <= -0.45 && bearishBreadth >= 5) {
+      if (niftyChg <= -0.45 && bearishBreadth >= minBreadth) {
         optionBias = 'PE';
-      } else if (niftyChg >= 0.45 && bullishBreadth >= 5) {
+      } else if (niftyChg >= 0.45 && bullishBreadth >= minBreadth) {
         optionBias = 'CE';
       }
 
@@ -2429,8 +2631,8 @@ export class TradingEngine {
             Math.round(
               76 +
                 (Math.abs(niftyChg) >= 0.65 ? 8 : 0) +
-                (optionBias === 'CE' && bullishBreadth >= 7 ? 6 : 0) +
-                (optionBias === 'PE' && bearishBreadth >= 7 ? 6 : 0)
+                (optionBias === 'CE' && bullishBreadth >= strongBreadth ? 6 : 0) +
+                (optionBias === 'PE' && bearishBreadth >= strongBreadth ? 6 : 0)
             )
           );
           const optConvictionBudget =
@@ -2555,7 +2757,7 @@ export class TradingEngine {
 
     if (candidates.length === 0) return;
 
-    for (const top of candidates.slice(0, 6)) {
+    for (const top of candidates.slice(0, 15)) {
       if (this.state.positions.length >= this.state.guardrails.maxOpenPositions) {
         break;
       }
@@ -2624,9 +2826,28 @@ export class TradingEngine {
       }
 
       const side: OrderSide = 'BUY';
-      const stopDistance = Math.max(top.atr14 * strat.stopLossAtrMult, top.ltp * 0.005);
-      const targetDistance = Math.max(top.atr14 * strat.targetAtrMult, stopDistance * 1.8);
+      const atrStopDistance = Math.max(top.atr14 * strat.stopLossAtrMult, top.ltp * 0.005);
+      const entryClock = this.getIstClock();
+      const or = this.openingRanges.get(top.symbol);
 
+      // Anchor ORB_VWAP stop to the 15-min Opening Range midpoint when valid and risk-bounded
+      let stopDistance = atrStopDistance;
+      if (
+        strat.id === 'ORB_VWAP' &&
+        or &&
+        or.istDate === entryClock.istDateStr &&
+        or.orMid > 0 &&
+        or.orMid < top.ltp
+      ) {
+        const orMidDist = top.ltp - or.orMid;
+        const maxBoundedOrStop = Math.max(atrStopDistance * 1.35, top.ltp * 0.02);
+        const minBoundedOrStop = top.ltp * 0.004;
+        if (orMidDist >= minBoundedOrStop) {
+          stopDistance = Math.min(maxBoundedOrStop, orMidDist);
+        }
+      }
+
+      const targetDistance = Math.max(top.atr14 * strat.targetAtrMult, stopDistance * 1.85);
       const stopLoss = round2(top.ltp - stopDistance);
       const takeProfit = round2(top.ltp + targetDistance);
 
@@ -2681,6 +2902,49 @@ export class TradingEngine {
 
       if (!riskResult.approved || riskResult.approvedQty < 1) {
         continue;
+      }
+
+      // Time Machine Pre-Trade Odds Gate (2,000x empirical bootstrap + 60-day 5m replay net of Upstox fees)
+      const tm = await runTimeMachineGate({
+        symbol: top.symbol,
+        strategyId: strat.id,
+        entryPrice: top.ltp,
+        stopLoss,
+        takeProfit,
+        qty: riskResult.approvedQty,
+        productType: this.state.guardrails.productType,
+        instrumentType: 'EQUITY',
+        istDateStr: entryClock.istDateStr,
+        istMinutesNow: entryClock.totalMins,
+        squareoffMins: sqMins,
+      });
+
+      if (!tm.allowed) {
+        this.orderRejectedUntilMs.set(top.symbol, Date.now() + 180_000);
+        this.addRiskAudit({
+          symbol: top.symbol,
+          side,
+          requestedQty: riskResult.approvedQty,
+          approvedQty: 0,
+          strategyId: strat.id,
+          decision: 'REJECTED',
+          rule: 'TIME_MACHINE_ODDS_GATE',
+          reason: tm.reason,
+        });
+        continue;
+      }
+
+      if (tm.checked) {
+        this.addRiskAudit({
+          symbol: top.symbol,
+          side,
+          requestedQty: riskResult.approvedQty,
+          approvedQty: riskResult.approvedQty,
+          strategyId: strat.id,
+          decision: 'APPROVED',
+          rule: 'TIME_MACHINE_PASSED',
+          reason: tm.reason,
+        });
       }
 
       const fill = await executeLiveUpstoxOrder({

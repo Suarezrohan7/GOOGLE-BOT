@@ -75,24 +75,24 @@ export function OverviewView({
     {
       label: '01. Upstox Live Feed',
       metric: state.upstoxConnected
-        ? `${liveTickersCount}/12 NSE Synced`
+        ? `${liveTickersCount}/${state.tickers.length} NSE Synced`
         : 'Awaiting Token',
       sub:
         state.upstoxLiveBalanceInr !== null
           ? `Upstox Bal ${formatInr(state.upstoxLiveBalanceInr)}`
-          : 'v2/v3 Market Quotes',
+          : 'v2/v3 Nifty 50 Quotes',
       active: state.upstoxConnected,
     },
     {
       label: '02. Signal Scanner',
-      metric: `${activeSignalsCount} Active / 12 NSE`,
-      sub: 'ORB · Z-Score · Pairs',
+      metric: `${activeSignalsCount} Active / ${state.tickers.length} NSE`,
+      sub: '5m ORB · Z-Score · Pairs',
       active: activeSignalsCount > 0,
     },
     {
-      label: '03. 11-Gate Long-Only Risk',
+      label: '03. Risk + Time Machine',
       metric: `${approvedAudits} Pass · ${blockedAudits} Cut`,
-      sub: `BUY Only · ${state.guardrails.riskPerTradePct}% (₹1k-₹2k)`,
+      sub: `2000x Replay · ${state.guardrails.riskPerTradePct}% Risk`,
       active: state.status === 'RUNNING',
     },
     {

@@ -175,14 +175,14 @@ export function StrategiesView({ state, onUpdateStrategy }: StrategiesViewProps)
                   : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
               }`}
             >
-              {signalOnly ? 'Signals Only' : 'All 12 Stocks'}
+              {signalOnly ? 'Signals Only' : `All ${state.tickers.length} Stocks`}
             </button>
           </div>
         </div>
 
-        <div className="overflow-x-auto">
+        <div className="overflow-x-auto max-h-[540px] overflow-y-auto">
           <table className="w-full text-left border-collapse text-xs">
-            <thead>
+            <thead className="sticky top-0 bg-[#090E17] z-10">
               <tr className="border-b border-slate-800 bg-[#090E17] text-slate-400 font-medium">
                 <th className="py-2.5 px-4">Symbol</th>
                 <th className="py-2.5 px-3">Sector</th>

@@ -1,0 +1,499 @@
+import type { InstrumentType, ProductType, StrategyId } from '../shared/types.ts';
+import { calculateIndianTransactionCosts, round2 } from './indiaMarket.ts';
+import { fetchUpstoxHistoricalCandles, getUpstoxAccessToken } from './upstoxClient.ts';
+
+export interface CandleTuple {
+  minOfDay: number;
+  o: number;
+  h: number;
+  l: number;
+  c: number;
+}
+
+export interface EmpiricalBarSample {
+  retPct: number;
+  highUpPct: number;
+  lowDownPct: number;
+}
+
+export interface HistoricalSession {
+  date: string;
+  orHigh: number;
+  orLow: number;
+  orMid: number;
+  bars: CandleTuple[];
+}
+
+export interface TimeMachineProfile {
+  symbol: string;
+  istDateStr: string;
+  bucketSamples: Map<number, EmpiricalBarSample[]>;
+  allSamples: EmpiricalBarSample[];
+  sessions: HistoricalSession[];
+  fetchedAtMs: number;
+}
+
+export interface TimeMachineInput {
+  symbol: string;
+  strategyId: StrategyId;
+  entryPrice: number;
+  stopLoss: number;
+  takeProfit: number;
+  qty: number;
+  productType: ProductType;
+  instrumentType?: InstrumentType;
+  istDateStr: string;
+  istMinutesNow: number;
+  squareoffMins?: number;
+}
+
+export interface TimeMachineResult {
+  checked: boolean;
+  allowed: boolean;
+  targetFirstPct: number;
+  stopFirstPct: number;
+  openAtClosePct: number;
+  expectedGrossPnlInr: number;
+  expectedNetPnlInr: number;
+  roundTripFeesInr: number;
+  histFired: number;
+  histWins: number;
+  histStops: number;
+  summary: string;
+  reason: string;
+}
+
+const MAX_CACHED_PROFILES = 15;
+const NEGATIVE_COOLDOWN_MS = 5 * 60_000;
+const VERDICT_CACHE_TTL_MS = 3 * 60_000;
+
+const profileCache = new Map<string, TimeMachineProfile>();
+const failedCooldownMs = new Map<string, number>();
+const verdictCache = new Map<string, { expiresAtMs: number; result: TimeMachineResult }>();
+
+function fnv1aSeed(text: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function parseIstDateAndMinute(tsIso: string): { date: string; minOfDay: number } | null {
+  const ms = Date.parse(tsIso);
+  if (!Number.isFinite(ms)) return null;
+  const ist = new Date(ms + 330 * 60_000);
+  const y = ist.getUTCFullYear();
+  const m = String(ist.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(ist.getUTCDate()).padStart(2, '0');
+  const minOfDay = ist.getUTCHours() * 60 + ist.getUTCMinutes();
+  return { date: `${y}-${m}-${d}`, minOfDay };
+}
+
+function bucketIndexForMinute(minOfDay: number): number {
+  return Math.max(0, Math.min(11, Math.floor((minOfDay - 555) / 30)));
+}
+
+export function buildProfileFromCandles(
+  symbol: string,
+  istDateStr: string,
+  rawCandles: Array<[string, number, number, number, number, number, number]>
+): TimeMachineProfile {
+  const byDate = new Map<string, CandleTuple[]>();
+
+  for (const row of rawCandles) {
+    const parsed = parseIstDateAndMinute(String(row[0]));
+    if (!parsed) continue;
+    if (parsed.date >= istDateStr) continue;
+    if (parsed.minOfDay < 555 || parsed.minOfDay > 925) continue;
+
+    const o = Number(row[1]);
+    const h = Number(row[2]);
+    const l = Number(row[3]);
+    const c = Number(row[4]);
+    if (o <= 0 || h <= 0 || l <= 0 || c <= 0) continue;
+
+    const list = byDate.get(parsed.date) ?? [];
+    list.push({ minOfDay: parsed.minOfDay, o, h, l, c });
+    byDate.set(parsed.date, list);
+  }
+
+  const bucketSamples = new Map<number, EmpiricalBarSample[]>();
+  const allSamples: EmpiricalBarSample[] = [];
+  const sessions: HistoricalSession[] = [];
+
+  for (const [date, bars] of byDate.entries()) {
+    bars.sort((a, b) => a.minOfDay - b.minOfDay);
+    // Deduplicate overlapping chunk boundaries by minOfDay
+    const deduped: CandleTuple[] = [];
+    for (const b of bars) {
+      if (deduped.length === 0 || deduped[deduped.length - 1].minOfDay !== b.minOfDay) {
+        deduped.push(b);
+      }
+    }
+    if (deduped.length < 15) continue;
+
+    let orHigh = 0;
+    let orLow = Number.MAX_SAFE_INTEGER;
+    let orCount = 0;
+    for (const b of deduped) {
+      if (b.minOfDay >= 555 && b.minOfDay < 570) {
+        orHigh = Math.max(orHigh, b.h);
+        orLow = Math.min(orLow, b.l);
+        orCount++;
+      }
+      if (b.minOfDay <= 900) {
+        const retPct = (b.c - b.o) / b.o;
+        const highUpPct = Math.max(0, (b.h - b.o) / b.o);
+        const lowDownPct = Math.max(0, (b.o - b.l) / b.o);
+        const sample: EmpiricalBarSample = { retPct, highUpPct, lowDownPct };
+        allSamples.push(sample);
+        const bucket = bucketIndexForMinute(b.minOfDay);
+        const arr = bucketSamples.get(bucket) ?? [];
+        arr.push(sample);
+        bucketSamples.set(bucket, arr);
+      }
+    }
+
+    sessions.push({
+      date,
+      orHigh: orCount > 0 ? orHigh : 0,
+      orLow: orCount > 0 && orLow < Number.MAX_SAFE_INTEGER ? orLow : 0,
+      orMid: orCount > 0 && orLow < Number.MAX_SAFE_INTEGER ? (orHigh + orLow) / 2 : 0,
+      bars: deduped.filter((b) => b.minOfDay <= 905),
+    });
+  }
+
+  sessions.sort((a, b) => a.date.localeCompare(b.date));
+
+  return {
+    symbol,
+    istDateStr,
+    bucketSamples,
+    allSamples,
+    sessions,
+    fetchedAtMs: Date.now(),
+  };
+}
+
+async function getOrFetchSymbolProfile(
+  symbol: string,
+  istDateStr: string
+): Promise<TimeMachineProfile | null> {
+  const cacheKey = `${symbol}|${istDateStr}`;
+  const cached = profileCache.get(cacheKey);
+  if (cached) {
+    // Refresh LRU position
+    profileCache.delete(cacheKey);
+    profileCache.set(cacheKey, cached);
+    return cached;
+  }
+
+  const blockedUntil = failedCooldownMs.get(symbol) ?? 0;
+  if (Date.now() < blockedUntil || !getUpstoxAccessToken()) {
+    return null;
+  }
+
+  try {
+    const endDt = new Date(`${istDateStr}T00:00:00Z`);
+    const fmt = (dt: Date) => dt.toISOString().slice(0, 10);
+
+    const to1 = new Date(endDt.getTime() - 1 * 86_400_000);
+    const from1 = new Date(endDt.getTime() - 30 * 86_400_000);
+    const to2 = new Date(endDt.getTime() - 31 * 86_400_000);
+    const from2 = new Date(endDt.getTime() - 60 * 86_400_000);
+
+    const [recentRes, olderRes] = await Promise.all([
+      fetchUpstoxHistoricalCandles(symbol, 'minutes', 5, fmt(from1), fmt(to1)),
+      fetchUpstoxHistoricalCandles(symbol, 'minutes', 5, fmt(from2), fmt(to2)),
+    ]);
+
+    const combined = [
+      ...(olderRes.ok ? olderRes.candles : []),
+      ...(recentRes.ok ? recentRes.candles : []),
+    ];
+
+    if (combined.length < 150) {
+      failedCooldownMs.set(symbol, Date.now() + NEGATIVE_COOLDOWN_MS);
+      return null;
+    }
+
+    const profile = buildProfileFromCandles(symbol, istDateStr, combined);
+    if (profile.sessions.length < 8 || profile.allSamples.length < 100) {
+      failedCooldownMs.set(symbol, Date.now() + NEGATIVE_COOLDOWN_MS);
+      return null;
+    }
+
+    if (profileCache.size >= MAX_CACHED_PROFILES) {
+      const oldestKey = profileCache.keys().next().value;
+      if (oldestKey) profileCache.delete(oldestKey);
+    }
+    profileCache.set(cacheKey, profile);
+    return profile;
+  } catch {
+    failedCooldownMs.set(symbol, Date.now() + NEGATIVE_COOLDOWN_MS);
+    return null;
+  }
+}
+
+export function evaluateTimeMachineProfile(
+  profile: TimeMachineProfile,
+  input: TimeMachineInput
+): TimeMachineResult {
+  const {
+    symbol,
+    strategyId,
+    entryPrice,
+    stopLoss,
+    takeProfit,
+    qty,
+    productType,
+    instrumentType = 'EQUITY',
+    istDateStr,
+    istMinutesNow,
+    squareoffMins = 900,
+  } = input;
+
+  const entryChg = calculateIndianTransactionCosts(
+    entryPrice,
+    qty,
+    'BUY',
+    productType,
+    instrumentType
+  ).totalChargesInr;
+  const exitChg = calculateIndianTransactionCosts(
+    entryPrice,
+    qty,
+    'SELL',
+    productType,
+    instrumentType
+  ).totalChargesInr;
+  const roundTripFeesInr = round2(entryChg + exitChg);
+
+  const stopDistPct = Math.max(0.002, (entryPrice - stopLoss) / entryPrice);
+  const targetDistPct = Math.max(0.004, (takeProfit - entryPrice) / entryPrice);
+  const rrRatio = targetDistPct / stopDistPct;
+
+  // Part A: 2,000-iteration deterministic time-of-day bootstrap simulation to 15:00 IST
+  const ITERATIONS = 2000;
+  const remainingBars = Math.max(1, Math.min(69, Math.floor((squareoffMins - istMinutesNow) / 5)));
+  const bucketBar = Math.floor(istMinutesNow / 5);
+  const rng = mulberry32(fnv1aSeed(`${istDateStr}|${symbol}|${strategyId}|${bucketBar}`));
+
+  const stopNorm = 1 - stopDistPct;
+  const targetNorm = 1 + targetDistPct;
+
+  let targetFirstCount = 0;
+  let stopFirstCount = 0;
+  let openAtCloseCount = 0;
+  let simReturnSum = 0;
+
+  for (let i = 0; i < ITERATIONS; i++) {
+    let price = 1.0;
+    let settled = false;
+
+    for (let step = 0; step < remainingBars; step++) {
+      const simMin = istMinutesNow + step * 5;
+      const bucket = bucketIndexForMinute(simMin);
+      const pool = profile.bucketSamples.get(bucket);
+      const samples = pool && pool.length >= 12 ? pool : profile.allSamples;
+      const sample = samples[Math.floor(rng() * samples.length)];
+
+      const barLow = price * (1 - sample.lowDownPct);
+      const barHigh = price * (1 + sample.highUpPct);
+
+      // Conservative ordering: if stop and target both touch inside same 5m bar, stop fills first
+      if (barLow <= stopNorm) {
+        stopFirstCount++;
+        simReturnSum -= stopDistPct;
+        settled = true;
+        break;
+      }
+      if (barHigh >= targetNorm) {
+        targetFirstCount++;
+        simReturnSum += targetDistPct;
+        settled = true;
+        break;
+      }
+
+      price = price * (1 + sample.retPct);
+    }
+
+    if (!settled) {
+      openAtCloseCount++;
+      simReturnSum += price - 1.0;
+    }
+  }
+
+  const meanSimRet = simReturnSum / ITERATIONS;
+  const expectedGrossPnlInr = round2(meanSimRet * entryPrice * qty);
+  const expectedNetPnlInr = round2(expectedGrossPnlInr - roundTripFeesInr);
+
+  const targetFirstPct = round2((targetFirstCount / ITERATIONS) * 100);
+  const stopFirstPct = round2((stopFirstCount / ITERATIONS) * 100);
+  const openAtClosePct = round2((openAtCloseCount / ITERATIONS) * 100);
+
+  // Part B: Historical setup replay on real past 5-min NSE sessions (~40 trading days)
+  let histFired = 0;
+  let histWins = 0;
+  let histStops = 0;
+  let histRetSum = 0;
+
+  for (const sess of profile.sessions) {
+    let triggerIdx = -1;
+    let histEntry = 0;
+    let histStop = 0;
+    let histTarget = 0;
+
+    if (strategyId === 'ORB_VWAP') {
+      if (sess.orHigh <= 0 || sess.orMid <= 0) continue;
+      for (let idx = 0; idx < sess.bars.length; idx++) {
+        const b = sess.bars[idx];
+        if (b.minOfDay >= 570 && b.minOfDay <= 855 && b.c > sess.orHigh * 1.0003) {
+          triggerIdx = idx;
+          histEntry = b.c;
+          const rawStopPct = Math.min(
+            stopDistPct * 1.4,
+            Math.max(stopDistPct * 0.6, (histEntry - sess.orMid) / histEntry)
+          );
+          histStop = histEntry * (1 - rawStopPct);
+          histTarget = histEntry * (1 + rawStopPct * rrRatio);
+          break;
+        }
+      }
+    } else {
+      // Intraday mean-reversion / pairs catch-up replay around current IST window
+      for (let idx = 2; idx < sess.bars.length; idx++) {
+        const b = sess.bars[idx];
+        if (Math.abs(b.minOfDay - istMinutesNow) <= 35 && b.c < sess.bars[0].o * 0.9965) {
+          triggerIdx = idx;
+          histEntry = b.c;
+          histStop = histEntry * (1 - stopDistPct);
+          histTarget = histEntry * (1 + targetDistPct);
+          break;
+        }
+      }
+    }
+
+    if (triggerIdx === -1 || histEntry <= 0) continue;
+    histFired++;
+
+    let exitRet = (sess.bars[sess.bars.length - 1].c - histEntry) / histEntry;
+    let closedByLevel = false;
+    for (let j = triggerIdx + 1; j < sess.bars.length; j++) {
+      const b = sess.bars[j];
+      if (b.l <= histStop) {
+        exitRet = (histStop - histEntry) / histEntry;
+        histStops++;
+        closedByLevel = true;
+        break;
+      }
+      if (b.h >= histTarget) {
+        exitRet = (histTarget - histEntry) / histEntry;
+        histWins++;
+        closedByLevel = true;
+        break;
+      }
+    }
+    if (!closedByLevel && exitRet > 0.001) {
+      histWins++;
+    } else if (!closedByLevel && exitRet < -0.001) {
+      histStops++;
+    }
+    histRetSum += exitRet;
+  }
+
+  const histMeanRetPct = histFired > 0 ? (histRetSum / histFired) * 100 : 0;
+
+  let allowed = true;
+  let reason = '';
+
+  if (expectedNetPnlInr <= 0) {
+    allowed = false;
+    reason = `Time Machine blocked ${symbol} (${strategyId}): 2,000 replays yield negative E[Net]=${expectedNetPnlInr.toFixed(1)} INR after ₹${roundTripFeesInr.toFixed(1)} Upstox fees (Target ${targetFirstPct}% vs Stop ${stopFirstPct}%).`;
+  } else if (stopFirstPct > targetFirstPct + 12 && expectedNetPnlInr < roundTripFeesInr * 0.75) {
+    allowed = false;
+    reason = `Time Machine blocked ${symbol}: unfavorable odds (Stop ${stopFirstPct}% > Target ${targetFirstPct}% by >12pt, marginal E[Net] ₹${expectedNetPnlInr.toFixed(1)}).`;
+  } else if (
+    histFired >= 5 &&
+    histMeanRetPct < -0.15 &&
+    expectedNetPnlInr < roundTripFeesInr * 0.5
+  ) {
+    allowed = false;
+    reason = `Time Machine blocked ${symbol}: ${histWins}/${histFired} historical setup wins (avg ${histMeanRetPct.toFixed(2)}%) & marginal E[Net] ₹${expectedNetPnlInr.toFixed(1)}.`;
+  }
+
+  const summary = `TM 2000x: Tgt ${targetFirstPct.toFixed(1)}% / Stop ${stopFirstPct.toFixed(1)}% / EOD ${openAtClosePct.toFixed(1)}% | E[Net] ${expectedNetPnlInr >= 0 ? '+' : ''}₹${expectedNetPnlInr.toFixed(0)} | Hist ${histWins}/${histFired}`;
+
+  if (allowed) {
+    reason = `${symbol} cleared Time Machine Odds Gate (${summary}).`;
+  }
+
+  return {
+    checked: true,
+    allowed,
+    targetFirstPct,
+    stopFirstPct,
+    openAtClosePct,
+    expectedGrossPnlInr,
+    expectedNetPnlInr,
+    roundTripFeesInr,
+    histFired,
+    histWins,
+    histStops,
+    summary,
+    reason,
+  };
+}
+
+export async function runTimeMachineGate(input: TimeMachineInput): Promise<TimeMachineResult> {
+  const bucketBar = Math.floor(input.istMinutesNow / 5);
+  const verdictKey = `${input.symbol}|${input.strategyId}|${input.istDateStr}|${bucketBar}|${input.qty}`;
+  const cachedVerdict = verdictCache.get(verdictKey);
+  if (cachedVerdict && Date.now() < cachedVerdict.expiresAtMs) {
+    return cachedVerdict.result;
+  }
+
+  const profile = await getOrFetchSymbolProfile(input.symbol, input.istDateStr);
+  if (!profile) {
+    return {
+      checked: false,
+      allowed: true,
+      targetFirstPct: 0,
+      stopFirstPct: 0,
+      openAtClosePct: 0,
+      expectedGrossPnlInr: 0,
+      expectedNetPnlInr: 0,
+      roundTripFeesInr: 0,
+      histFired: 0,
+      histWins: 0,
+      histStops: 0,
+      summary: 'TM unavailable (insufficient 5m history)',
+      reason: `Time Machine bypassed for ${input.symbol}: <8 days of 5-min history available yet.`,
+    };
+  }
+
+  const result = evaluateTimeMachineProfile(profile, input);
+
+  // Keep verdict cache bounded
+  if (verdictCache.size > 60) {
+    verdictCache.clear();
+  }
+  verdictCache.set(verdictKey, {
+    expiresAtMs: Date.now() + VERDICT_CACHE_TTL_MS,
+    result,
+  });
+  return result;
+}
