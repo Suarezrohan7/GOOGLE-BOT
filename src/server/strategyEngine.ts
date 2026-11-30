@@ -413,8 +413,10 @@ export class TradingEngine {
           this.state.indiaVix,
           this.state.guardrails.vixThrottleThreshold
         );
-        await this.warmUpUniverseIfNeeded(session.istDateStr);
-        await this.syncUpstoxAccountAndQuotes();
+        const syncRes = await this.syncUpstoxAccountAndQuotes();
+        if (syncRes.ok) {
+          await this.warmUpUniverseIfNeeded(session.istDateStr);
+        }
       }
     } catch {
       // Self-healing: continue starting timer even if initial sync encounters transient error
@@ -498,6 +500,9 @@ export class TradingEngine {
       let warmedCount = 0;
       for (const meta of NSE_UNIVERSE) {
         const daily = await fetchUpstoxHistoricalCandles(meta.symbol, 'days', 1, fromDate, toDate);
+        if (!daily.ok && daily.error && /401|token|unauthorized/i.test(daily.error)) {
+          break;
+        }
         if (daily.ok && daily.candles.length > 0) {
           const recentVols = daily.candles
             .slice(0, 10)
@@ -2257,14 +2262,16 @@ export class TradingEngine {
       // If market is closed (weekend, holiday, pre-open, post-close): sync every 15s so UPI deposits reflect quickly
       if (!session.canExecuteOrders && session.phase !== 'SQUAREOFF_WINDOW') {
         if (this.state.upstoxLiveBalanceInr === null || this.state.tickCount % 5 === 1) {
-          await this.warmUpUniverseIfNeeded(session.istDateStr);
           const syncRes = await this.syncUpstoxAccountAndQuotes();
           if (!syncRes.ok && this.state.status === 'AWAITING_UPSTOX_TOKEN') {
             return;
           }
+          if (syncRes.ok) {
+            await this.warmUpUniverseIfNeeded(session.istDateStr);
+          }
         }
         const prevStatus = this.state.status;
-        if (this.state.status !== 'PAUSED') {
+        if (this.state.status !== 'PAUSED' && this.state.status !== 'AWAITING_UPSTOX_TOKEN') {
           this.state.status = 'AWAITING_MARKET_OPEN';
           this.state.statusReason = session.isHoliday
             ? `NSE Holiday (${session.holidayName}). Live trading resumes next NSE trading day at 09:15 IST.`
@@ -2279,8 +2286,10 @@ export class TradingEngine {
       }
 
       // Pull live quotes & warm up daily/intraday candle history during active NSE market hours
-      await this.warmUpUniverseIfNeeded(session.istDateStr);
-      await this.syncUpstoxAccountAndQuotes();
+      const liveSyncRes = await this.syncUpstoxAccountAndQuotes();
+      if (liveSyncRes.ok) {
+        await this.warmUpUniverseIfNeeded(session.istDateStr);
+      }
 
       if (this.state.status === 'PAUSED') {
         // Keep entries paused while still monitoring stops/targets/15:05 squareoff below
