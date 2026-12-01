@@ -180,6 +180,7 @@ export class TradingEngine {
   private isWarmingUp = false;
   private recentOrderTimestamps: number[] = [];
   private orderRejectedUntilMs: Map<string, number> = new Map();
+  private lastSupVetoAuditMs: Map<string, number> = new Map();
   private marginCooldownUntilMs = 0;
   private timer: NodeJS.Timeout | null = null;
   private isStepping = false;
@@ -558,7 +559,7 @@ export class TradingEngine {
     }
     this.isWarmingUp = true;
     try {
-      // Load cached 10-day average daily volumes for today to avoid 50 REST calls on service restart
+      const cacheVersionTag = `${istDateStr}-med`;
       let cachedVolumesHit = false;
       try {
         if (fs.existsSync(AVG_VOLUME_CACHE_FILE)) {
@@ -566,7 +567,7 @@ export class TradingEngine {
             istDate?: string;
             volumes?: Record<string, number>;
           };
-          if (parsed?.istDate === istDateStr && parsed.volumes) {
+          if (parsed?.istDate === cacheVersionTag && parsed.volumes) {
             for (const [sym, vol] of Object.entries(parsed.volumes)) {
               if (Number(vol) > 0) this.avgDailyVolumes.set(sym, Number(vol));
             }
@@ -611,10 +612,12 @@ export class TradingEngine {
                 const recentVols = daily.candles
                   .slice(0, 10)
                   .map((c) => Number(c[5] ?? 0))
-                  .filter((v) => v > 0);
+                  .filter((v) => v > 0)
+                  .sort((a, b) => a - b);
                 if (recentVols.length > 0) {
-                  const avgVol = recentVols.reduce((a, b) => a + b, 0) / recentVols.length;
-                  this.avgDailyVolumes.set(meta.symbol, avgVol);
+                  // Use median so rebalancing/expiry volume spikes don't crush next-day RVOL
+                  const medVol = recentVols[Math.floor(recentVols.length / 2)];
+                  this.avgDailyVolumes.set(meta.symbol, medVol);
                 }
                 if (!this.priceHistories.has(meta.symbol)) {
                   const dailyCloses = daily.candles
@@ -660,7 +663,7 @@ export class TradingEngine {
           fs.writeFileSync(
             AVG_VOLUME_CACHE_FILE,
             JSON.stringify({
-              istDate: istDateStr,
+              istDate: cacheVersionTag,
               volumes: Object.fromEntries(this.avgDailyVolumes.entries()),
             }),
             'utf-8'
@@ -1485,7 +1488,19 @@ export class TradingEngine {
           : nextLtp;
     const high = Math.max(ticker.high || nextLtp, input.high ?? nextLtp);
     const low = ticker.low > 0 ? Math.min(ticker.low, input.low ?? nextLtp) : input.low ?? nextLtp;
-    const atr14 = round2(Math.max(nextLtp * 0.008, (high - low) * 0.7));
+
+    // Intraday 5-min ATR-14 scaled for swing horizon (clamped 0.5%–1.35% so single opening spikes never produce 5% stops)
+    const barsForAtr = this.fiveMinClosedBars.get(ticker.symbol) ?? [];
+    let rawAtr = (high - low) * 0.35;
+    if (barsForAtr.length >= 5) {
+      const slice = barsForAtr.slice(-14);
+      const avgBarRange =
+        slice.reduce((acc, b) => acc + Math.max(0.05, b.high - b.low), 0) / slice.length;
+      rawAtr = avgBarRange * 2.4;
+    }
+    const atr14 = round2(
+      Math.min(nextLtp * 0.0135, Math.max(nextLtp * 0.005, rawAtr))
+    );
 
     let computedRvol = ticker.rvol;
     if (input.rvol && input.rvol > 0) {
@@ -1651,11 +1666,11 @@ export class TradingEngine {
     // STRICT LONG-ONLY (BUY entries only; never short sell)
     if (
       orbConfirmed &&
-      t.rvol >= 1.05 &&
+      t.rvol >= 0.85 &&
       t.ltp > t.vwap &&
       t.ltp >= (t.open > 0 ? t.open * 0.999 : t.prevClose) &&
       t.ema9 >= t.ema21 &&
-      t.rsi14 >= 51 &&
+      t.rsi14 >= 50 &&
       t.rsi14 <= 76
     ) {
       signal = 'ORB_VWAP';
@@ -2797,16 +2812,20 @@ export class TradingEngine {
         this.state.aiSupervisor &&
         this.state.aiSupervisor.vetoedSymbols.includes(top.symbol)
       ) {
-        this.addRiskAudit({
-          symbol: top.symbol,
-          side: 'BUY',
-          requestedQty: 0,
-          approvedQty: 0,
-          strategyId: strat.id,
-          decision: 'THROTTLED',
-          rule: 'SUPERVISOR_VETO',
-          reason: `Quant Regime Supervisor vetoed ${top.symbol} under ${this.state.aiSupervisor.regimeAssessment} regime.`,
-        });
+        const lastVetoMs = this.lastSupVetoAuditMs.get(top.symbol) ?? 0;
+        if (Date.now() - lastVetoMs >= 180_000) {
+          this.lastSupVetoAuditMs.set(top.symbol, Date.now());
+          this.addRiskAudit({
+            symbol: top.symbol,
+            side: 'BUY',
+            requestedQty: 0,
+            approvedQty: 0,
+            strategyId: strat.id,
+            decision: 'THROTTLED',
+            rule: 'SUPERVISOR_VETO',
+            reason: `Quant Regime Supervisor vetoed ${top.symbol} under ${this.state.aiSupervisor.regimeAssessment} regime.`,
+          });
+        }
         continue;
       }
 

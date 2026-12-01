@@ -55,7 +55,8 @@ function runBuiltInQuantSupervisor(
 
   for (const t of activeTickers) {
     const symNews = news?.symbolBias?.[t.symbol];
-    if (t.rsi14 > 73 || t.rvol < 1.1 || (symNews && symNews.score <= -2)) {
+    const minRvol = t.signal === 'ORB_VWAP' ? 0.85 : 0.35;
+    if (t.rsi14 > 75 || t.rvol < minRvol || (symNews && symNews.score <= -2)) {
       vetoedSymbols.push(t.symbol);
     } else {
       approvedSymbols.push(t.symbol);

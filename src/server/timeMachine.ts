@@ -285,67 +285,9 @@ export function evaluateTimeMachineProfile(
   const stopDistPct = Math.max(0.002, (entryPrice - stopLoss) / entryPrice);
   const targetDistPct = Math.max(0.004, (takeProfit - entryPrice) / entryPrice);
   const rrRatio = targetDistPct / stopDistPct;
-
-  // Part A: 2,000-iteration deterministic time-of-day bootstrap simulation to 15:00 IST
-  const ITERATIONS = 2000;
   const remainingBars = Math.max(1, Math.min(69, Math.floor((squareoffMins - istMinutesNow) / 5)));
-  const bucketBar = Math.floor(istMinutesNow / 5);
-  const rng = mulberry32(fnv1aSeed(`${istDateStr}|${symbol}|${strategyId}|${bucketBar}`));
 
-  const stopNorm = 1 - stopDistPct;
-  const targetNorm = 1 + targetDistPct;
-
-  let targetFirstCount = 0;
-  let stopFirstCount = 0;
-  let openAtCloseCount = 0;
-  let simReturnSum = 0;
-
-  for (let i = 0; i < ITERATIONS; i++) {
-    let price = 1.0;
-    let settled = false;
-
-    for (let step = 0; step < remainingBars; step++) {
-      const simMin = istMinutesNow + step * 5;
-      const bucket = bucketIndexForMinute(simMin);
-      const pool = profile.bucketSamples.get(bucket);
-      const samples = pool && pool.length >= 12 ? pool : profile.allSamples;
-      const sample = samples[Math.floor(rng() * samples.length)];
-
-      const barLow = price * (1 - sample.lowDownPct);
-      const barHigh = price * (1 + sample.highUpPct);
-
-      // Conservative ordering: if stop and target both touch inside same 5m bar, stop fills first
-      if (barLow <= stopNorm) {
-        stopFirstCount++;
-        simReturnSum -= stopDistPct;
-        settled = true;
-        break;
-      }
-      if (barHigh >= targetNorm) {
-        targetFirstCount++;
-        simReturnSum += targetDistPct;
-        settled = true;
-        break;
-      }
-
-      price = price * (1 + sample.retPct);
-    }
-
-    if (!settled) {
-      openAtCloseCount++;
-      simReturnSum += price - 1.0;
-    }
-  }
-
-  const meanSimRet = simReturnSum / ITERATIONS;
-  const expectedGrossPnlInr = round2(meanSimRet * entryPrice * qty);
-  const expectedNetPnlInr = round2(expectedGrossPnlInr - roundTripFeesInr);
-
-  const targetFirstPct = round2((targetFirstCount / ITERATIONS) * 100);
-  const stopFirstPct = round2((stopFirstCount / ITERATIONS) * 100);
-  const openAtClosePct = round2((openAtCloseCount / ITERATIONS) * 100);
-
-  // Part B: Historical setup replay on real past 5-min NSE sessions (~40 trading days)
+  // Part A: Historical setup replay on real past 5-min NSE sessions (~38-45 trading days)
   let histFired = 0;
   let histWins = 0;
   let histStops = 0;
@@ -356,28 +298,29 @@ export function evaluateTimeMachineProfile(
     let histEntry = 0;
     let histStop = 0;
     let histTarget = 0;
+    const sessOpen = sess.bars[0]?.o ?? 0;
 
     if (strategyId === 'ORB_VWAP') {
       if (sess.orHigh <= 0 || sess.orMid <= 0) continue;
       for (let idx = 0; idx < sess.bars.length; idx++) {
         const b = sess.bars[idx];
-        if (b.minOfDay >= 570 && b.minOfDay <= 855 && b.c > sess.orHigh * 1.0003) {
+        if (b.minOfDay >= 570 && b.minOfDay <= 855 && b.c > sess.orHigh * 1.0002) {
           triggerIdx = idx;
           histEntry = b.c;
           const rawStopPct = Math.min(
-            stopDistPct * 1.4,
-            Math.max(stopDistPct * 0.6, (histEntry - sess.orMid) / histEntry)
+            stopDistPct * 1.35,
+            Math.max(stopDistPct * 0.65, (histEntry - sess.orMid) / histEntry)
           );
           histStop = histEntry * (1 - rawStopPct);
           histTarget = histEntry * (1 + rawStopPct * rrRatio);
           break;
         }
       }
-    } else {
-      // Intraday mean-reversion / pairs catch-up replay around current IST window
-      for (let idx = 2; idx < sess.bars.length; idx++) {
+    } else if (sessOpen > 0) {
+      // Intraday pullback / oversold mean-reversion replay
+      for (let idx = 3; idx < sess.bars.length; idx++) {
         const b = sess.bars[idx];
-        if (Math.abs(b.minOfDay - istMinutesNow) <= 35 && b.c < sess.bars[0].o * 0.9965) {
+        if (b.minOfDay >= 570 && b.minOfDay <= 855 && b.c <= sessOpen * 0.995) {
           triggerIdx = idx;
           histEntry = b.c;
           histStop = histEntry * (1 - stopDistPct);
@@ -407,32 +350,98 @@ export function evaluateTimeMachineProfile(
         break;
       }
     }
-    if (!closedByLevel && exitRet > 0.001) {
+    if (!closedByLevel && exitRet > 0.0005) {
       histWins++;
-    } else if (!closedByLevel && exitRet < -0.001) {
+    } else if (!closedByLevel && exitRet < -0.0005) {
       histStops++;
     }
     histRetSum += exitRet;
   }
 
-  const histMeanRetPct = histFired > 0 ? (histRetSum / histFired) * 100 : 0;
+  const histMeanRet = histFired > 0 ? histRetSum / histFired : 0;
+  const histExpectedNetInr = round2(histMeanRet * entryPrice * qty - roundTripFeesInr);
+  const histWinRate = histFired > 0 ? histWins / histFired : 0;
+
+  // Part B: 2,000-iteration deterministic time-of-day bootstrap simulation to 15:00 IST
+  // De-mean raw 60-day macro drift and inject empirical conditional setup edge so bearish months don't poison intraday geometry tests
+  const ITERATIONS = 2000;
+  const bucketBar = Math.floor(istMinutesNow / 5);
+  const rng = mulberry32(fnv1aSeed(`${istDateStr}|${symbol}|${strategyId}|${bucketBar}`));
+  const macroMeanBarRet =
+    profile.allSamples.length > 0
+      ? profile.allSamples.reduce((a, s) => a + s.retPct, 0) / profile.allSamples.length
+      : 0;
+  const conditionalBarEdge =
+    histFired >= 4
+      ? Math.max(-0.00015, Math.min(0.00022, histMeanRet / Math.max(8, remainingBars)))
+      : 0.00005;
+
+  const stopNorm = 1 - stopDistPct;
+  const targetNorm = 1 + targetDistPct;
+
+  let targetFirstCount = 0;
+  let stopFirstCount = 0;
+  let openAtCloseCount = 0;
+  let simReturnSum = 0;
+
+  for (let i = 0; i < ITERATIONS; i++) {
+    let price = 1.0;
+    let settled = false;
+
+    for (let step = 0; step < remainingBars; step++) {
+      const simMin = istMinutesNow + step * 5;
+      const bucket = bucketIndexForMinute(simMin);
+      const pool = profile.bucketSamples.get(bucket);
+      const samples = pool && pool.length >= 12 ? pool : profile.allSamples;
+      const sample = samples[Math.floor(rng() * samples.length)];
+
+      const adjRet = sample.retPct - macroMeanBarRet + conditionalBarEdge;
+      const barLow = price * (1 - Math.max(0.0002, sample.lowDownPct - Math.min(0, macroMeanBarRet)));
+      const barHigh = price * (1 + Math.max(0.0002, sample.highUpPct + Math.max(0, conditionalBarEdge)));
+
+      // Conservative ordering: if stop and target both touch inside same 5m bar, stop fills first
+      if (barLow <= stopNorm) {
+        stopFirstCount++;
+        simReturnSum -= stopDistPct;
+        settled = true;
+        break;
+      }
+      if (barHigh >= targetNorm) {
+        targetFirstCount++;
+        simReturnSum += targetDistPct;
+        settled = true;
+        break;
+      }
+
+      price = price * (1 + adjRet);
+    }
+
+    if (!settled) {
+      openAtCloseCount++;
+      simReturnSum += price - 1.0;
+    }
+  }
+
+  const meanSimRet = simReturnSum / ITERATIONS;
+  const expectedGrossPnlInr = round2(meanSimRet * entryPrice * qty);
+  const expectedNetPnlInr = round2(expectedGrossPnlInr - roundTripFeesInr);
+
+  const targetFirstPct = round2((targetFirstCount / ITERATIONS) * 100);
+  const stopFirstPct = round2((stopFirstCount / ITERATIONS) * 100);
+  const openAtClosePct = round2((openAtCloseCount / ITERATIONS) * 100);
 
   let allowed = true;
   let reason = '';
 
-  if (expectedNetPnlInr <= 0) {
+  if (expectedNetPnlInr <= 0 && !(histFired >= 5 && histExpectedNetInr > roundTripFeesInr)) {
     allowed = false;
-    reason = `Time Machine blocked ${symbol} (${strategyId}): 2,000 replays yield negative E[Net]=${expectedNetPnlInr.toFixed(1)} INR after ₹${roundTripFeesInr.toFixed(1)} Upstox fees (Target ${targetFirstPct}% vs Stop ${stopFirstPct}%).`;
-  } else if (stopFirstPct > targetFirstPct + 12 && expectedNetPnlInr < roundTripFeesInr * 0.75) {
+    reason = `Time Machine blocked ${symbol} (${strategyId}): 2,000 replays yield negative E[Net]=${expectedNetPnlInr.toFixed(1)} INR after ₹${roundTripFeesInr.toFixed(1)} Upstox fees (Tgt ${targetFirstPct}% vs Stop ${stopFirstPct}%, Hist ${histWins}/${histFired}).`;
+  } else if (histFired >= 6 && histExpectedNetInr <= -roundTripFeesInr && histWinRate < 0.32) {
     allowed = false;
-    reason = `Time Machine blocked ${symbol}: unfavorable odds (Stop ${stopFirstPct}% > Target ${targetFirstPct}% by >12pt, marginal E[Net] ₹${expectedNetPnlInr.toFixed(1)}).`;
-  } else if (
-    histFired >= 5 &&
-    histMeanRetPct < -0.15 &&
-    expectedNetPnlInr < roundTripFeesInr * 0.5
-  ) {
+    reason = `Time Machine blocked ${symbol}: weak historical setup (${histWins}/${histFired} wins, Hist E[Net] ₹${histExpectedNetInr.toFixed(0)} after fees).`;
+  } else if (remainingBars < 4 && targetFirstPct < 15) {
     allowed = false;
-    reason = `Time Machine blocked ${symbol}: ${histWins}/${histFired} historical setup wins (avg ${histMeanRetPct.toFixed(2)}%) & marginal E[Net] ₹${expectedNetPnlInr.toFixed(1)}.`;
+    reason = `Time Machine blocked ${symbol}: insufficient runway before 15:00 IST (${remainingBars * 5}m left, Tgt ${targetFirstPct}%).`;
   }
 
   const summary = `TM 2000x: Tgt ${targetFirstPct.toFixed(1)}% / Stop ${stopFirstPct.toFixed(1)}% / EOD ${openAtClosePct.toFixed(1)}% | E[Net] ${expectedNetPnlInr >= 0 ? '+' : ''}₹${expectedNetPnlInr.toFixed(0)} | Hist ${histWins}/${histFired}`;
