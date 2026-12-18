@@ -385,27 +385,27 @@ export class TradingEngine {
                 survivalFloorInr: 0,
               }));
             }
-            if (
-              parsed.status === 'DEADMAN_LOCK' &&
-              typeof parsed.statusReason === 'string' &&
-              parsed.statusReason.includes('Equity ₹0 <=') &&
-              Array.isArray(parsed.positions) &&
-              parsed.positions.length === 0
-            ) {
-              const recoveredCap = Math.max(
-                0,
-                round2((parsed.peakEquityInr || 0) + (parsed.realizedPnlInr || 0))
-              );
-              parsed.upstoxLiveBalanceInr = null;
-              parsed.guardrails.allocatedCapitalInr = recoveredCap;
-              parsed.initialCapitalInr = round2(recoveredCap - (parsed.realizedPnlInr || 0));
-              parsed.status = getUpstoxAccessToken()
-                ? 'AWAITING_MARKET_OPEN'
-                : 'AWAITING_UPSTOX_TOKEN';
-              parsed.statusReason =
-                'Recovered from EOD ₹0 margin glitch; syncing live Upstox balance & WhatsApp approval.';
-              parsed.tokenPromptSlotsSent = [];
-            }
+          }
+          if (
+            parsed.status === 'DEADMAN_LOCK' &&
+            typeof parsed.statusReason === 'string' &&
+            parsed.statusReason.includes('Equity ₹0 <=') &&
+            Array.isArray(parsed.positions) &&
+            parsed.positions.length === 0
+          ) {
+            const recoveredCap = Math.max(
+              0,
+              round2((parsed.peakEquityInr || 0) + (parsed.realizedPnlInr || 0))
+            );
+            parsed.upstoxLiveBalanceInr = null;
+            parsed.guardrails.allocatedCapitalInr = recoveredCap;
+            parsed.initialCapitalInr = round2(recoveredCap - (parsed.realizedPnlInr || 0));
+            parsed.status = getUpstoxAccessToken()
+              ? 'AWAITING_MARKET_OPEN'
+              : 'AWAITING_UPSTOX_TOKEN';
+            parsed.statusReason =
+              'Recovered from EOD ₹0 margin glitch; syncing live Upstox balance & WhatsApp approval.';
+            parsed.tokenPromptSlotsSent = [];
           }
           return parsed;
         }
