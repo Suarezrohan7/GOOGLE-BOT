@@ -2569,6 +2569,10 @@ export class TradingEngine {
 
       // Pull live quotes & warm up daily/intraday candle history during active NSE market hours
       const liveSyncRes = await this.syncUpstoxAccountAndQuotes();
+      if (!liveSyncRes.ok && this.state.status === 'AWAITING_UPSTOX_TOKEN') {
+        this.persistState();
+        return;
+      }
       if (liveSyncRes.ok) {
         await this.warmUpUniverseIfNeeded(session.istDateStr);
       }
