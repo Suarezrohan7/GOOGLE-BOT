@@ -32,6 +32,7 @@ import {
   fetchAffordableNiftyOption,
   fetchUpstoxFunds,
   fetchUpstoxHistoricalCandles,
+  fetchUpstoxHoldings,
   fetchUpstoxIndexSnapshots,
   fetchUpstoxIntradayCandles,
   fetchUpstoxNseQuotes,
@@ -44,38 +45,76 @@ import {
 } from './upstoxClient.ts';
 import { pollTelegramCommands, sendTelegramAlert } from './telegramBot.ts';
 import { getCachedMarketNewsDigest, refreshMarketNewsDigest } from './newsFeed.ts';
-import { NIFTY_50_UNIVERSE, NIFTY_SECTOR_PAIRS } from './niftyUniverse.ts';
+import { NIFTY_SECTOR_PAIRS } from './niftyUniverse.ts';
+import { SWING_UNIVERSE } from './swingUniverse.ts';
+import {
+  analyzeDailyTechnicalStructure,
+  fetchDailySwingCandles,
+  getCachedDossier,
+  getCachedTechnicalStructure,
+  runInstitutionalResearch,
+  type DailyCandle,
+} from './screenerResearch.ts';
 import { runTimeMachineGate } from './timeMachine.ts';
 
-const NSE_UNIVERSE = NIFTY_50_UNIVERSE;
+const NSE_UNIVERSE = SWING_UNIVERSE;
 
 const DEFAULT_GUARDRAILS: GuardrailsConfig = {
   allocatedCapitalInr: 0,
   maxDailyLossPct: 100.0,
   maxTotalDrawdownPct: 25.0,
-  riskPerTradePct: 15.0,
-  maxOpenPositions: 3,
-  maxSingleStockWeightPct: 60,
-  maxSectorPositions: 2,
+  riskPerTradePct: 12.0,
+  maxOpenPositions: 2,
+  maxSingleStockWeightPct: 90,
+  maxSectorPositions: 1,
   maxOrdersPerMinute: 6,
   consecutiveLossCooldownCount: 3,
   cooldownMinutes: 30,
   vixThrottleThreshold: 18.0,
   autoSquareoffIst: '15:00',
   slippageBps: 5,
-  productType: 'MIS',
-  allowIndexOptions: true,
+  productType: 'CNC',
+  allowIndexOptions: false,
+  ddpiEnabled: false,
 };
 
 const DEFAULT_STRATEGIES: StrategyConfig[] = [
   {
-    id: 'ORB_VWAP',
-    name: '5m ORB + VWAP Momentum',
+    id: 'SWING_BREAKOUT',
+    name: 'Institutional Swing Breakout (CNC)',
     description:
-      'True 15-min Opening Range (09:15–09:30 IST) breakout confirmed by closed 5-min candle, VWAP, EMA9>EMA21 & Time Machine odds.',
-    enabled: true,
+      'Screener.in 20Y Analyst Dossier (>=7.0/10 BUY) + Stage-2 Daily 20-Day High Volume Breakout (optional toggle; off by default in favor of higher-win-rate Pullback).',
+    enabled: false,
     capitalWeightPct: 40,
-    minConfidence: 62,
+    minConfidence: 74,
+    stopLossAtrMult: 2.2,
+    targetAtrMult: 6.0,
+    tradesCount: 0,
+    winCount: 0,
+    netPnlInr: 0,
+  },
+  {
+    id: 'SWING_PULLBACK',
+    name: 'Institutional Pullback to 20-EMA (CNC)',
+    description:
+      'Screener.in Institutional BUY (>=7.0/10) pulling back cleanly to rising Daily 20-EMA above 50/200-DMA (+20% runner target, trailing stop from +8.5%).',
+    enabled: true,
+    capitalWeightPct: 100,
+    minConfidence: 66,
+    stopLossAtrMult: 2.0,
+    targetAtrMult: 6.0,
+    tradesCount: 0,
+    winCount: 0,
+    netPnlInr: 0,
+  },
+  {
+    id: 'ORB_VWAP',
+    name: '5m ORB + VWAP Momentum (Intraday)',
+    description:
+      'True 15-min Opening Range breakout confirmed by closed 5-min candle & VWAP (MIS intraday only).',
+    enabled: false,
+    capitalWeightPct: 30,
+    minConfidence: 64,
     stopLossAtrMult: 1.15,
     targetAtrMult: 2.2,
     tradesCount: 0,
@@ -84,12 +123,12 @@ const DEFAULT_STRATEGIES: StrategyConfig[] = [
   },
   {
     id: 'MEAN_REVERSION',
-    name: 'Bollinger Z-Score Reversion',
+    name: 'Bollinger Z-Score Reversion (Intraday)',
     description:
       'Fades intraday oversold Z-score (-1.25σ) & RSI exhaustion snapping off intraday low.',
-    enabled: true,
-    capitalWeightPct: 30,
-    minConfidence: 60,
+    enabled: false,
+    capitalWeightPct: 20,
+    minConfidence: 62,
     stopLossAtrMult: 1.0,
     targetAtrMult: 1.85,
     tradesCount: 0,
@@ -98,12 +137,12 @@ const DEFAULT_STRATEGIES: StrategyConfig[] = [
   },
   {
     id: 'PAIRS_SPREAD',
-    name: 'Sector Pairs Spread',
+    name: 'Sector Pairs Spread (Intraday)',
     description:
       'Market-neutral relative-value catch-up across correlated sector leaders (HDFC/ICICI, INFY/TCS).',
-    enabled: true,
-    capitalWeightPct: 30,
-    minConfidence: 63,
+    enabled: false,
+    capitalWeightPct: 20,
+    minConfidence: 65,
     stopLossAtrMult: 1.1,
     targetAtrMult: 2.0,
     tradesCount: 0,
@@ -176,6 +215,11 @@ export class TradingEngine {
   private fiveMinCurrentBar: Map<string, FiveMinBar> = new Map();
   private openingRanges: Map<string, OpeningRange> = new Map();
   private avgDailyVolumes: Map<string, number> = new Map();
+  private dailyCandlesMap: Map<string, DailyCandle[]> = new Map();
+  private heldDematSymbols: Set<string> = new Set();
+  private lastHoldingsSyncMs = 0;
+  private lastScreenerWarmMs = 0;
+  private screenerCursorIdx = 0;
   private warmedUpIstDate: string | null = null;
   private isWarmingUp = false;
   private recentOrderTimestamps: number[] = [];
@@ -331,60 +375,37 @@ export class TradingEngine {
           ) {
             parsed.guardrails.autoSquareoffIst = '15:00';
           }
-          // Apply user-calibrated multi-slot & 25% survival defaults on fresh/zero-trade deployments
-          if (parsed.trades.length === 0 && parsed.positions.length === 0) {
-            if (
-              parsed.guardrails.maxTotalDrawdownPct === 50 ||
-              parsed.guardrails.maxTotalDrawdownPct === 100
-            ) {
-              parsed.guardrails.maxTotalDrawdownPct = 25.0;
-            }
-            if (
-              parsed.guardrails.maxDailyLossPct === 25 ||
-              parsed.guardrails.maxDailyLossPct === 6
-            ) {
-              parsed.guardrails.maxDailyLossPct = 100.0;
-            }
-            if (
-              parsed.guardrails.riskPerTradePct === 5 ||
-              parsed.guardrails.riskPerTradePct === 8 ||
-              parsed.guardrails.riskPerTradePct === 3.5
-            ) {
-              parsed.guardrails.riskPerTradePct = 15.0;
-            }
-            if (parsed.guardrails.maxOpenPositions === 1) {
-              parsed.guardrails.maxOpenPositions = 3;
-            }
-            if (parsed.guardrails.maxSectorPositions === 1) {
-              parsed.guardrails.maxSectorPositions = 2;
-            }
-            if (
-              parsed.guardrails.maxSingleStockWeightPct === 95 ||
-              parsed.guardrails.maxSingleStockWeightPct === 100
-            ) {
-              parsed.guardrails.maxSingleStockWeightPct = 60;
-            }
-            parsed.strategies = parsed.strategies.map((s) => {
-              if (s.tradesCount > 0) return s;
-              const def = DEFAULT_STRATEGIES.find((d) => d.id === s.id);
-              return def
-                ? {
-                    ...s,
-                    minConfidence: def.minConfidence,
-                    targetAtrMult: def.targetAtrMult,
-                  }
-                : s;
+          // Migrate v1 intraday MIS state cleanly to Institutional CNC Swing v2 (preserving status/PAUSED & history)
+          const hasSwingStrategies = parsed.strategies.some((s) => s.id === 'SWING_BREAKOUT');
+          if (!hasSwingStrategies) {
+            const existingMap = new Map(parsed.strategies.map((s) => [s.id, s]));
+            parsed.strategies = DEFAULT_STRATEGIES.map((def) => {
+              const prev = existingMap.get(def.id);
+              if (!prev) return { ...def };
+              return {
+                ...def,
+                tradesCount: prev.tradesCount,
+                winCount: prev.winCount,
+                netPnlInr: prev.netPnlInr,
+              };
             });
-            if (parsed.upstoxLiveBalanceInr === null) {
-              parsed.guardrails.allocatedCapitalInr = 0;
-              parsed.initialCapitalInr = 0;
-              parsed.peakEquityInr = 0;
-              parsed.equityCurve = parsed.equityCurve.slice(0, 1).map((pt) => ({
-                ...pt,
-                equityInr: 0,
-                survivalFloorInr: 0,
-              }));
+            if (parsed.positions.length === 0) {
+              parsed.guardrails = {
+                ...parsed.guardrails,
+                productType: 'CNC',
+                ddpiEnabled: false,
+                allowIndexOptions: false,
+                maxOpenPositions: 2,
+                maxSingleStockWeightPct: 90,
+                maxSectorPositions: 1,
+                riskPerTradePct: 12.0,
+                maxTotalDrawdownPct: 25.0,
+                maxDailyLossPct: 100.0,
+              };
             }
+          }
+          if (parsed.guardrails.ddpiEnabled === undefined) {
+            parsed.guardrails.ddpiEnabled = false;
           }
           if (
             parsed.status === 'DEADMAN_LOCK' &&
@@ -604,10 +625,13 @@ export class TradingEngine {
       }
 
       const toDate = istDateStr;
-      const fromDt = new Date(Date.now() - 25 * 24 * 60 * 60 * 1000);
+      const fromDt = new Date(Date.now() - 365 * 24 * 60 * 60 * 1000);
       const fromDate = fromDt.toISOString().slice(0, 10);
       const clock = this.getIstClock();
       const inIntradayHours = clock.totalMins >= 9 * 60 + 15 && clock.totalMins <= 15 * 60 + 35;
+      const useIntradayOrb = this.state.strategies.some(
+        (s) => (s.id === 'ORB_VWAP' || s.id === 'MEAN_REVERSION') && s.enabled
+      );
 
       let warmedCount = 0;
       let tokenAborted = false;
@@ -619,7 +643,7 @@ export class TradingEngine {
         await Promise.all(
           batch.map(async (meta) => {
             if (tokenAborted) return;
-            if (!cachedVolumesHit || !this.avgDailyVolumes.has(meta.symbol)) {
+            if (!this.dailyCandlesMap.has(meta.symbol)) {
               const daily = await fetchUpstoxHistoricalCandles(
                 meta.symbol,
                 'days',
@@ -632,13 +656,27 @@ export class TradingEngine {
                 return;
               }
               if (daily.ok && daily.candles.length > 0) {
+                const ordered: DailyCandle[] = [...daily.candles]
+                  .reverse()
+                  .map((c) => ({
+                    date: String(c[0]).slice(0, 10),
+                    open: Number(c[1]),
+                    high: Number(c[2]),
+                    low: Number(c[3]),
+                    close: Number(c[4]),
+                    volume: Number(c[5] || 0),
+                  }))
+                  .filter((c) => c.close > 0);
+                if (ordered.length > 0) {
+                  this.dailyCandlesMap.set(meta.symbol, ordered);
+                }
+
                 const recentVols = daily.candles
                   .slice(0, 10)
                   .map((c) => Number(c[5] ?? 0))
                   .filter((v) => v > 0)
                   .sort((a, b) => a - b);
                 if (recentVols.length > 0) {
-                  // Use median so rebalancing/expiry volume spikes don't crush next-day RVOL
                   const medVol = recentVols[Math.floor(recentVols.length / 2)];
                   this.avgDailyVolumes.set(meta.symbol, medVol);
                 }
@@ -658,7 +696,7 @@ export class TradingEngine {
               warmedCount += 1;
             }
 
-            if (inIntradayHours) {
+            if (inIntradayHours && useIntradayOrb) {
               const intraday = await fetchUpstoxIntradayCandles(meta.symbol, 'minutes', 5);
               if (intraday.ok && intraday.candles.length > 0) {
                 this.hydrateIntradayBarsFromCandles(meta.symbol, istDateStr, intraday.candles);
@@ -675,7 +713,7 @@ export class TradingEngine {
             }
           })
         );
-        if (i + batchSize < NSE_UNIVERSE.length && (!cachedVolumesHit || inIntradayHours)) {
+        if (i + batchSize < NSE_UNIVERSE.length) {
           await new Promise((r) => setTimeout(r, 120));
         }
       }
@@ -696,13 +734,55 @@ export class TradingEngine {
         }
       }
 
-      if (warmedCount >= 25 && !tokenAborted) {
+      if (warmedCount >= 40 && !tokenAborted) {
         this.warmedUpIstDate = istDateStr;
       }
     } catch {
       // Transient warmup errors will be retried on next session check
     } finally {
       this.isWarmingUp = false;
+    }
+  }
+
+  private async warmNextScreenerDossierBatch(): Promise<void> {
+    if (Date.now() - this.lastScreenerWarmMs < 12_000) return;
+    this.lastScreenerWarmMs = Date.now();
+    if (this.state.tickers.length === 0) return;
+
+    const eq = this.computeEquityMetrics();
+    const budgetCap =
+      this.state.upstoxLiveBalanceInr !== null
+        ? Math.max(eq.currentEquity, this.state.upstoxLiveBalanceInr)
+        : eq.currentEquity > 0
+          ? eq.currentEquity
+          : 15000;
+
+    // Scan up to 2 affordable Markup/Accumulation candidates per batch without blocking RAM
+    let checked = 0;
+    for (let step = 0; step < this.state.tickers.length && checked < 2; step++) {
+      const idx = (this.screenerCursorIdx + step) % this.state.tickers.length;
+      const t = this.state.tickers[idx];
+      if (!t || t.ltp <= 0 || t.ltp > budgetCap * 1.05) continue;
+      if (getCachedDossier(t.symbol)) continue;
+
+      const candles = this.dailyCandlesMap.get(t.symbol);
+      const tech = candles ? analyzeDailyTechnicalStructure(candles, t.ltp) : null;
+      if (tech && (tech.phase === 'MARKUP' || tech.phase === 'ACCUMULATION')) {
+        this.screenerCursorIdx = (idx + 1) % this.state.tickers.length;
+        checked++;
+        const dossier = await runInstitutionalResearch(t.symbol, t.ltp, false);
+        if (dossier) {
+          this.state.tickers[idx] = this.evaluateSignalForTicker({
+            ...this.state.tickers[idx],
+            institutionalScore: dossier.convictionScore,
+            institutionalVerdict: dossier.verdict,
+            institutionalSummary: dossier.summaryLine,
+          });
+        }
+      }
+    }
+    if (checked === 0) {
+      this.screenerCursorIdx = (this.screenerCursorIdx + 10) % this.state.tickers.length;
     }
   }
 
@@ -910,14 +990,110 @@ export class TradingEngine {
       }
     }
 
-    // 3. Broker-authoritative live Upstox position adoption & closed-trade reconciliation
-    const livePosRes = await fetchUpstoxPositions();
+    // 3. Broker-authoritative live Upstox positions + Demat holdings adoption & closed-trade reconciliation
+    const [livePosRes, holdingsRes] = await Promise.all([
+      fetchUpstoxPositions(),
+      Date.now() - this.lastHoldingsSyncMs >= 12_000
+        ? fetchUpstoxHoldings().then((r) => {
+            this.lastHoldingsSyncMs = Date.now();
+            return r;
+          })
+        : Promise.resolve(null),
+    ]);
+
     if (livePosRes.ok) {
       const activeKeys = new Set<string>();
       const dayList = livePosRes.dayPositions ?? livePosRes.positions;
-      const todayIst = this.getIstClock().istDateStr;
+      const syncClock = this.getIstClock();
+      const todayIst = syncClock.istDateStr;
 
-      // 3a. Adopt or qty-sync any open LONG positions currently live on Upstox
+      // Track settled + T+1 Demat holdings so cross-day duplicate buys (e.g. Monday INFY -> Tuesday INFY) are strictly blocked
+      if (holdingsRes?.ok) {
+        this.heldDematSymbols.clear();
+        for (const h of holdingsRes.holdings) {
+          if (h.totalQty <= 0) continue;
+          const symUpper = h.symbol.toUpperCase();
+          this.heldDematSymbols.add(symUpper);
+          activeKeys.add(symUpper);
+          if (h.instrumentToken) activeKeys.add(h.instrumentToken);
+
+          const existing = this.state.positions.find(
+            (p) =>
+              p.symbol.toUpperCase() === symUpper ||
+              (h.instrumentToken && p.instrumentKey === h.instrumentToken)
+          );
+          const ticker = this.state.tickers.find((t) => t.symbol.toUpperCase() === symUpper);
+          const curPx = round2(
+            ticker && ticker.ltp > 0
+              ? ticker.ltp
+              : h.lastPrice > 0
+                ? h.lastPrice
+                : h.averagePrice
+          );
+          if (existing) {
+            if (existing.productType === 'CNC' && existing.qty !== h.totalQty && h.totalQty > 0) {
+              existing.qty = h.totalQty;
+            }
+            if (curPx > 0) existing.currentPrice = curPx;
+          } else if (h.averagePrice > 0) {
+            const meta = NSE_UNIVERSE.find((u) => u.symbol === symUpper);
+            const tech = this.dailyCandlesMap.get(symUpper)
+              ? analyzeDailyTechnicalStructure(this.dailyCandlesMap.get(symUpper)!, curPx)
+              : null;
+            const dAtr = tech?.dailyAtr14 ?? round2(h.averagePrice * 0.025);
+            const stopDist = Math.min(
+              h.averagePrice * 0.075,
+              Math.max(dAtr * 2.2, h.averagePrice * 0.055)
+            );
+            const stopLoss = round2(Math.max(1, h.averagePrice - stopDist));
+            const takeProfit = round2(h.averagePrice + Math.max(dAtr * 5.0, h.averagePrice * 0.18));
+            const entryCharges = calculateIndianTransactionCosts(
+              h.averagePrice,
+              h.totalQty,
+              'BUY',
+              'CNC',
+              'EQUITY'
+            ).totalChargesInr;
+            this.state.positions.push({
+              id: `UPX-HOLD-${symUpper}`,
+              symbol: symUpper,
+              instrumentKey: h.instrumentToken || resolveUpstoxInstrumentKey(symUpper),
+              instrumentType: 'EQUITY',
+              sector: meta?.sector || 'Banking',
+              side: 'BUY',
+              qty: h.totalQty,
+              entryPrice: round2(h.averagePrice),
+              currentPrice: curPx,
+              stopLoss,
+              trailingStop: null,
+              takeProfit,
+              strategyId: 'SWING_BREAKOUT',
+              productType: 'CNC',
+              entryChargesInr: entryCharges,
+              unrealizedPnlInr: round2((curPx - h.averagePrice) * h.totalQty - entryCharges),
+              riskAmountInr: round2(stopDist * h.totalQty),
+              highestPriceSeen: Math.max(round2(h.averagePrice), curPx),
+              openedAt: new Date().toISOString(),
+            });
+            this.addRiskAudit({
+              symbol: symUpper,
+              side: 'BUY',
+              requestedQty: h.totalQty,
+              approvedQty: h.totalQty,
+              strategyId: 'SWING_BREAKOUT',
+              decision: 'APPROVED',
+              rule: 'UPSTOX_DEMAT_HOLDING_SYNCED',
+              reason: `Adopted settled/T+1 Upstox CNC holding: ${h.totalQty} ${symUpper} @ ₹${h.averagePrice.toFixed(2)} (SL ₹${stopLoss.toFixed(1)}, Target ₹${takeProfit.toFixed(1)}).`,
+            });
+          }
+        }
+      } else {
+        for (const sym of this.heldDematSymbols) {
+          activeKeys.add(sym);
+        }
+      }
+
+      // 3a. Adopt or qty-sync any open intraday/CNC positions currently live on Upstox short-term book
       for (const lp of livePosRes.positions) {
         if (lp.quantity <= 0) continue;
         const symUpper = lp.symbol.toUpperCase();
@@ -945,10 +1121,25 @@ export class TradingEngine {
           const meta = NSE_UNIVERSE.find((u) => u.symbol === symUpper);
           const isOpt = lp.instrumentToken.startsWith('NSE_FO|');
           const prod: 'MIS' | 'CNC' = lp.product.toUpperCase() === 'D' ? 'CNC' : 'MIS';
-          const atr = ticker?.atr14 && ticker.atr14 > 0 ? ticker.atr14 : round2(liveEntry * 0.01);
-          const stopDist = round2(Math.max(atr * 1.15, liveEntry * 0.008));
+          const tech =
+            prod === 'CNC' && this.dailyCandlesMap.get(symUpper)
+              ? analyzeDailyTechnicalStructure(this.dailyCandlesMap.get(symUpper)!, liveCur)
+              : null;
+          const atr =
+            prod === 'CNC'
+              ? tech?.dailyAtr14 ?? round2(liveEntry * 0.025)
+              : ticker?.atr14 && ticker.atr14 > 0
+                ? ticker.atr14
+                : round2(liveEntry * 0.01);
+          const stopDist =
+            prod === 'CNC'
+              ? Math.min(liveEntry * 0.075, Math.max(atr * 2.2, liveEntry * 0.055))
+              : round2(Math.max(atr * 1.15, liveEntry * 0.008));
           const stopLoss = round2(Math.max(1, liveEntry - stopDist));
-          const takeProfit = round2(liveEntry + Math.max(atr * 2.2, stopDist * 1.8));
+          const takeProfit =
+            prod === 'CNC'
+              ? round2(liveEntry + Math.max(atr * 5.0, liveEntry * 0.18))
+              : round2(liveEntry + Math.max(atr * 2.2, stopDist * 1.8));
           const instType: InstrumentType = isOpt ? 'OPTION_CE' : 'EQUITY';
           const entryCharges = calculateIndianTransactionCosts(
             liveEntry,
@@ -971,11 +1162,12 @@ export class TradingEngine {
             stopLoss,
             trailingStop: null,
             takeProfit,
-            strategyId: 'ORB_VWAP',
+            strategyId: prod === 'CNC' ? 'SWING_BREAKOUT' : 'ORB_VWAP',
             productType: prod,
             entryChargesInr: entryCharges,
             unrealizedPnlInr: round2((liveCur - liveEntry) * lp.quantity - entryCharges),
             riskAmountInr: round2(stopDist * lp.quantity),
+            highestPriceSeen: Math.max(liveEntry, liveCur),
             openedAt: new Date().toISOString(),
           });
           this.addRiskAudit({
@@ -983,23 +1175,31 @@ export class TradingEngine {
             side: 'BUY',
             requestedQty: lp.quantity,
             approvedQty: lp.quantity,
-            strategyId: 'ORB_VWAP',
+            strategyId: prod === 'CNC' ? 'SWING_BREAKOUT' : 'ORB_VWAP',
             decision: 'APPROVED',
             rule: 'UPSTOX_POSITION_ADOPTED',
-            reason: `Synced live Upstox position: ${lp.quantity} ${symUpper} @ ₹${liveEntry.toFixed(2)} (SL ₹${stopLoss.toFixed(1)}, Target ₹${takeProfit.toFixed(1)}).`,
+            reason: `Synced live Upstox ${prod} position: ${lp.quantity} ${symUpper} @ ₹${liveEntry.toFixed(2)} (SL ₹${stopLoss.toFixed(1)}, Target ₹${takeProfit.toFixed(1)}).`,
           });
           void sendTelegramAlert(
-            `SYNCED LIVE UPSTOX POSITION: ${symUpper} x ${lp.quantity} @ ₹${liveEntry.toFixed(2)}\nSL ₹${stopLoss.toFixed(1)} | Target ₹${takeProfit.toFixed(1)}`
+            `SYNCED LIVE UPSTOX ${prod} POSITION: ${symUpper} x ${lp.quantity} @ ₹${liveEntry.toFixed(2)}\nSL ₹${stopLoss.toFixed(1)} | Target ₹${takeProfit.toFixed(1)}`
           );
         }
       }
 
       // 3b. Reconcile any bot-tracked position that is no longer open on Upstox (manual exit / RMS)
-      const orphanPositions = this.state.positions.filter(
-        (p) =>
+      // Protect T+0->T+1 CNC rollover by only reconciling CNC exits during regular NSE hours when holdingsRes succeeded
+      const allowCncReconcile =
+        Boolean(holdingsRes?.ok) && syncClock.totalMins >= 9 * 60 + 16 && syncClock.totalMins <= 15 * 60 + 30;
+      const orphanPositions = this.state.positions.filter((p) => {
+        const missingFromBroker =
           !activeKeys.has(p.symbol.toUpperCase()) &&
-          !(p.instrumentKey && activeKeys.has(p.instrumentKey))
-      );
+          !(p.instrumentKey && activeKeys.has(p.instrumentKey));
+        if (!missingFromBroker) return false;
+        if (p.productType === 'CNC') {
+          return allowCncReconcile;
+        }
+        return true;
+      });
       for (const orphan of orphanPositions) {
         const closedMatch = dayList.find(
           (d) =>
@@ -1007,12 +1207,18 @@ export class TradingEngine {
             (d.symbol.toUpperCase() === orphan.symbol.toUpperCase() ||
               (orphan.instrumentKey && d.instrumentToken === orphan.instrumentKey))
         );
-        this.reconcileClosedPosition(orphan.id, 'SIGNAL_EXIT', closedMatch);
+        const exitWhy = orphan.pendingManualSell
+          ? (orphan.manualSellReason as TradeRecord['exitReason']) || 'SIGNAL_EXIT'
+          : 'SIGNAL_EXIT';
+        this.reconcileClosedPosition(orphan.id, exitWhy, closedMatch);
+        if (orphan.pendingManualSell) {
+          void sendTelegramAlert(
+            `SELL CONFIRMED IN UPSTOX: ${orphan.symbol} x ${orphan.qty} closed (${exitWhy}).`
+          );
+        }
       }
 
       // 3c. Backfill today's closed Upstox intraday trades not yet recorded in state.trades
-      // Guard: only backfill during/after live NSE open (>=09:15 IST) so previous-day unsettled Upstox rows at 00:00–09:14 IST are never double-counted
-      const syncClock = this.getIstClock();
       if (syncClock.totalMins >= 9 * 60 + 15) {
         for (const dp of dayList) {
           if (dp.quantity !== 0 || dp.dayBuyQty <= 0 || dp.daySellQty <= 0) continue;
@@ -1064,7 +1270,7 @@ export class TradingEngine {
             qty,
             entryPrice: entryPx,
             exitPrice: exitPx,
-            strategyId: 'ORB_VWAP',
+            strategyId: prod === 'CNC' ? 'SWING_BREAKOUT' : 'ORB_VWAP',
             productType: prod,
             grossPnlInr,
             chargesInr: totalCharges,
@@ -1078,10 +1284,12 @@ export class TradingEngine {
         }
       }
 
-      // Only rebase initialCapitalInr from fresh non-zero Upstox funds when BOTH bot state and live Upstox have zero open positions
+      // Only rebase initialCapitalInr from fresh non-zero Upstox funds when bot positions, short-term positions, AND Demat holdings are all empty
+      const noDematHoldings = holdingsRes?.ok ? holdingsRes.holdings.length === 0 : this.heldDematSymbols.size === 0;
       if (
         this.state.positions.length === 0 &&
         livePosRes.positions.length === 0 &&
+        noDematHoldings &&
         syncedFundsAvail !== null
       ) {
         const liveAvail = syncedFundsAvail;
@@ -1108,6 +1316,9 @@ export class TradingEngine {
         }
       }
     }
+
+    // Background warm-up of daily charts & Screener dossiers (memory-capped 2/tick)
+    void this.warmNextScreenerDossierBatch();
 
     this.state.upstoxLastSyncAt = new Date().toISOString();
     this.persistState();
@@ -1689,59 +1900,98 @@ export class TradingEngine {
     let signalSide: OrderSide | null = null;
     let signalConfidence = 0;
 
-    const clock = this.getIstClock();
-    const inLiveNseWindow = clock.totalMins >= 9 * 60 + 15 && clock.totalMins <= 15 * 60 + 30;
-    const or = this.openingRanges.get(t.symbol);
-    const closedBars = this.fiveMinClosedBars.get(t.symbol) ?? [];
-    const lastClosedBar = closedBars.length > 0 ? closedBars[closedBars.length - 1] : null;
+    const dossier = getCachedDossier(t.symbol);
+    const candles = this.dailyCandlesMap.get(t.symbol);
+    const tech = candles
+      ? analyzeDailyTechnicalStructure(candles, t.ltp)
+      : getCachedTechnicalStructure(t.symbol, t.ltp);
 
-    // During live NSE trading, ORB_VWAP requires completed 15m Opening Range (>=09:30 IST) AND a closed 5m candle above OR-High
-    const orbConfirmed = inLiveNseWindow
-      ? clock.totalMins >= 9 * 60 + 30 &&
-        Boolean(or && or.istDate === clock.istDateStr && or.orHigh > 0) &&
-        Boolean(lastClosedBar && or && lastClosedBar.close > or.orHigh * 1.0003) &&
-        Boolean(or && t.ltp >= or.orHigh)
-      : t.ltp >= (t.open > 0 ? t.open * 0.999 : t.prevClose);
+    const institutionalScore = dossier?.convictionScore ?? t.institutionalScore;
+    const institutionalVerdict = dossier?.verdict ?? t.institutionalVerdict;
+    const institutionalSummary = dossier?.summaryLine ?? t.institutionalSummary;
 
-    // STRICT LONG-ONLY (BUY entries only; never short sell)
-    if (
-      orbConfirmed &&
-      t.rvol >= 0.85 &&
-      t.ltp > t.vwap &&
-      t.ltp >= (t.open > 0 ? t.open * 0.999 : t.prevClose) &&
-      t.ema9 >= t.ema21 &&
-      t.rsi14 >= 50 &&
-      t.rsi14 <= 76
-    ) {
-      signal = 'ORB_VWAP';
-      signalSide = 'BUY';
-      const orbBreakBonus =
-        or && or.orHigh > 0 && t.ltp > or.orHigh
-          ? Math.min(8, Math.round(((t.ltp - or.orHigh) / or.orHigh) * 1200))
-          : 0;
-      signalConfidence = Math.min(
-        95,
-        Math.round(63 + Math.max(0, t.rvol - 1.0) * 28 + orbBreakBonus)
-      );
-    } else if (
-      (t.zScore <= -1.25 || (t.ltp < t.vwap * 0.992 && t.rsi14 <= 44)) &&
-      t.rsi14 <= 46 &&
-      (t.prevClose <= 0 || t.ltp >= t.prevClose * 0.96) &&
-      (t.low <= 0 || t.ltp >= t.low * 1.001)
-    ) {
-      signal = 'MEAN_REVERSION';
-      signalSide = 'BUY';
-      signalConfidence = Math.min(92, Math.round(58 + Math.max(0.5, Math.abs(t.zScore)) * 15));
-    } else {
-      const peerSym = NIFTY_SECTOR_PAIRS[t.symbol];
-      if (peerSym) {
-        const peer = this.state.tickers.find((p) => p.symbol === peerSym);
-        if (peer && peer.ltp > 0 && peer.changePct > -0.4 && t.rsi14 < 62) {
-          const spreadPct = t.changePct - peer.changePct;
-          if (spreadPct <= -0.35) {
-            signal = 'PAIRS_SPREAD';
-            signalSide = 'BUY';
-            signalConfidence = Math.min(90, Math.round(60 + Math.abs(spreadPct) * 24));
+    const swingBreakoutStrat = this.state.strategies.find((s) => s.id === 'SWING_BREAKOUT');
+    const swingPullbackStrat = this.state.strategies.find((s) => s.id === 'SWING_PULLBACK');
+    const isSwingMode =
+      this.state.guardrails.productType === 'CNC' ||
+      Boolean(swingBreakoutStrat?.enabled) ||
+      Boolean(swingPullbackStrat?.enabled);
+
+    if (isSwingMode && tech && tech.swingSetup) {
+      const wantBreakout = tech.swingSetup === 'SWING_BREAKOUT' && swingBreakoutStrat?.enabled !== false;
+      const wantPullback = tech.swingSetup === 'SWING_PULLBACK' && swingPullbackStrat?.enabled !== false;
+      if (wantBreakout || wantPullback) {
+        signal = tech.swingSetup;
+        signalSide = 'BUY';
+        const baseScore = dossier
+          ? Math.round(dossier.convictionScore * 10)
+          : tech.swingSetup === 'SWING_BREAKOUT'
+            ? Math.min(82, Math.round(67 + Math.max(0, tech.latestVolRatio - 1.1) * 10))
+            : Math.min(78, Math.round(65 + Math.max(0, 60 - tech.rsi14) * 0.4));
+        signalConfidence =
+          dossier && dossier.verdict === 'AVOID' ? Math.min(48, baseScore) : baseScore;
+      }
+    }
+
+    // Legacy intraday fallback only if MIS intraday strategies are explicitly enabled
+    if (!signal) {
+      const clock = this.getIstClock();
+      const inLiveNseWindow = clock.totalMins >= 9 * 60 + 15 && clock.totalMins <= 15 * 60 + 30;
+      const or = this.openingRanges.get(t.symbol);
+      const closedBars = this.fiveMinClosedBars.get(t.symbol) ?? [];
+      const lastClosedBar = closedBars.length > 0 ? closedBars[closedBars.length - 1] : null;
+      const orbEnabled = this.state.strategies.find((s) => s.id === 'ORB_VWAP')?.enabled;
+      const meanRevEnabled = this.state.strategies.find((s) => s.id === 'MEAN_REVERSION')?.enabled;
+      const pairsEnabled = this.state.strategies.find((s) => s.id === 'PAIRS_SPREAD')?.enabled;
+
+      const orbConfirmed = inLiveNseWindow
+        ? clock.totalMins >= 9 * 60 + 30 &&
+          Boolean(or && or.istDate === clock.istDateStr && or.orHigh > 0) &&
+          Boolean(lastClosedBar && or && lastClosedBar.close > or.orHigh * 1.0003) &&
+          Boolean(or && t.ltp >= or.orHigh)
+        : t.ltp >= (t.open > 0 ? t.open * 0.999 : t.prevClose);
+
+      if (
+        orbEnabled &&
+        orbConfirmed &&
+        t.rvol >= 0.85 &&
+        t.ltp > t.vwap &&
+        t.ltp >= (t.open > 0 ? t.open * 0.999 : t.prevClose) &&
+        t.ema9 >= t.ema21 &&
+        t.rsi14 >= 50 &&
+        t.rsi14 <= 76
+      ) {
+        signal = 'ORB_VWAP';
+        signalSide = 'BUY';
+        const orbBreakBonus =
+          or && or.orHigh > 0 && t.ltp > or.orHigh
+            ? Math.min(8, Math.round(((t.ltp - or.orHigh) / or.orHigh) * 1200))
+            : 0;
+        signalConfidence = Math.min(
+          95,
+          Math.round(63 + Math.max(0, t.rvol - 1.0) * 28 + orbBreakBonus)
+        );
+      } else if (
+        meanRevEnabled &&
+        (t.zScore <= -1.25 || (t.ltp < t.vwap * 0.992 && t.rsi14 <= 44)) &&
+        t.rsi14 <= 46 &&
+        (t.prevClose <= 0 || t.ltp >= t.prevClose * 0.96) &&
+        (t.low <= 0 || t.ltp >= t.low * 1.001)
+      ) {
+        signal = 'MEAN_REVERSION';
+        signalSide = 'BUY';
+        signalConfidence = Math.min(92, Math.round(58 + Math.max(0.5, Math.abs(t.zScore)) * 15));
+      } else if (pairsEnabled) {
+        const peerSym = NIFTY_SECTOR_PAIRS[t.symbol];
+        if (peerSym) {
+          const peer = this.state.tickers.find((p) => p.symbol === peerSym);
+          if (peer && peer.ltp > 0 && peer.changePct > -0.4 && t.rsi14 < 62) {
+            const spreadPct = t.changePct - peer.changePct;
+            if (spreadPct <= -0.35) {
+              signal = 'PAIRS_SPREAD';
+              signalSide = 'BUY';
+              signalConfidence = Math.min(90, Math.round(60 + Math.abs(spreadPct) * 24));
+            }
           }
         }
       }
@@ -1761,6 +2011,9 @@ export class TradingEngine {
 
     return {
       ...t,
+      institutionalScore,
+      institutionalVerdict,
+      institutionalSummary,
       signal,
       signalSide,
       signalConfidence,
@@ -1810,32 +2063,52 @@ export class TradingEngine {
           ? ticker.ltp - pos.entryPrice
           : pos.entryPrice - ticker.ltp;
       const unrealizedPnlInr = round2(diff * pos.qty - pos.entryChargesInr);
+      const highestPriceSeen = Math.max(pos.highestPriceSeen ?? pos.entryPrice, ticker.ltp);
 
       let trailingStop = pos.trailingStop;
-      const feeBufferPerUnit = (pos.entryChargesInr * 2.2) / Math.max(1, pos.qty);
-      if (unrealizedPnlInr >= pos.riskAmountInr * 1.25 && pos.side === 'BUY' && ticker.ltp > pos.entryPrice) {
-        const lockHalfGain = pos.entryPrice + (ticker.ltp - pos.entryPrice) * 0.55;
-        const trailCandidate = round2(
-          Math.max(pos.entryPrice + feeBufferPerUnit, lockHalfGain, ticker.ltp - ticker.atr14 * 0.55)
-        );
-        trailingStop =
-          trailingStop === null ? trailCandidate : Math.max(trailingStop, trailCandidate);
-      } else if (unrealizedPnlInr >= pos.riskAmountInr * 0.6) {
-        const trailCandidate =
-          pos.side === 'BUY'
-            ? round2(
-                Math.max(pos.entryPrice + feeBufferPerUnit, ticker.ltp - ticker.atr14 * 0.7)
-              )
-            : round2(
-                Math.min(pos.entryPrice - feeBufferPerUnit, ticker.ltp + ticker.atr14 * 0.7)
-              );
-        if (trailingStop === null) {
-          trailingStop = trailCandidate;
-        } else {
+      if (pos.productType === 'CNC') {
+        // Swing trailing stop: activates at +8.5% gain (locks +2.5% / Daily 50-DMA / 2.5x ATR), tightens at +15% (+9% lock)
+        if (highestPriceSeen >= pos.entryPrice * 1.085) {
+          const candles = this.dailyCandlesMap.get(pos.symbol);
+          const tech = candles ? analyzeDailyTechnicalStructure(candles, ticker.ltp) : null;
+          const dailyAtr = tech?.dailyAtr14 ?? round2(pos.entryPrice * 0.025);
+          const isBigWinner = highestPriceSeen >= pos.entryPrice * 1.15;
+          const sma50Floor = tech ? tech.sma50 * 0.988 : pos.entryPrice * 1.02;
+          const atrMult = isBigWinner ? 2.0 : 2.5;
+          const pctTrail = isBigWinner ? highestPriceSeen * 0.945 : highestPriceSeen * 0.935;
+          const minLock = isBigWinner ? pos.entryPrice * 1.09 : pos.entryPrice * 1.025;
+          const trailCandidate = round2(
+            Math.max(minLock, Math.min(pctTrail, highestPriceSeen - dailyAtr * atrMult), sma50Floor)
+          );
           trailingStop =
+            trailingStop === null ? trailCandidate : Math.max(trailingStop, trailCandidate);
+        }
+      } else {
+        const feeBufferPerUnit = (pos.entryChargesInr * 2.2) / Math.max(1, pos.qty);
+        if (unrealizedPnlInr >= pos.riskAmountInr * 1.25 && pos.side === 'BUY' && ticker.ltp > pos.entryPrice) {
+          const lockHalfGain = pos.entryPrice + (ticker.ltp - pos.entryPrice) * 0.55;
+          const trailCandidate = round2(
+            Math.max(pos.entryPrice + feeBufferPerUnit, lockHalfGain, ticker.ltp - ticker.atr14 * 0.55)
+          );
+          trailingStop =
+            trailingStop === null ? trailCandidate : Math.max(trailingStop, trailCandidate);
+        } else if (unrealizedPnlInr >= pos.riskAmountInr * 0.6) {
+          const trailCandidate =
             pos.side === 'BUY'
-              ? Math.max(trailingStop, trailCandidate)
-              : Math.min(trailingStop, trailCandidate);
+              ? round2(
+                  Math.max(pos.entryPrice + feeBufferPerUnit, ticker.ltp - ticker.atr14 * 0.7)
+                )
+              : round2(
+                  Math.min(pos.entryPrice - feeBufferPerUnit, ticker.ltp + ticker.atr14 * 0.7)
+                );
+          if (trailingStop === null) {
+            trailingStop = trailCandidate;
+          } else {
+            trailingStop =
+              pos.side === 'BUY'
+                ? Math.max(trailingStop, trailCandidate)
+                : Math.min(trailingStop, trailCandidate);
+          }
         }
       }
 
@@ -1844,12 +2117,16 @@ export class TradingEngine {
         currentPrice: ticker.ltp,
         unrealizedPnlInr,
         trailingStop,
+        highestPriceSeen,
       };
     });
   }
 
   private async manageOpenPositionsAndBreakers(isSquareoffWindow: boolean): Promise<boolean> {
     const toClose: Array<{ pos: Position; reason: TradeRecord['exitReason'] }> = [];
+    const ddpiEnabled = Boolean(this.state.guardrails.ddpiEnabled);
+    const clock = this.getIstClock();
+    const inNseHours = clock.totalMins >= 9 * 60 + 15 && clock.totalMins <= 15 * 60 + 30;
 
     for (const pos of this.state.positions) {
       if (isSquareoffWindow && pos.productType === 'MIS') {
@@ -1858,23 +2135,42 @@ export class TradingEngine {
       }
 
       const activeStop = pos.trailingStop ?? pos.stopLoss;
+      let hitReason: TradeRecord['exitReason'] | null = null;
       if (pos.side === 'BUY') {
         if (pos.currentPrice <= activeStop) {
-          toClose.push({
-            pos,
-            reason: pos.trailingStop !== null ? 'TRAILING_STOP' : 'STOP_LOSS',
-          });
+          hitReason = pos.trailingStop !== null ? 'TRAILING_STOP' : 'STOP_LOSS';
         } else if (pos.currentPrice >= pos.takeProfit) {
-          toClose.push({ pos, reason: 'TAKE_PROFIT' });
+          hitReason = 'TAKE_PROFIT';
         }
-      } else {
-        if (pos.currentPrice >= activeStop) {
-          toClose.push({
-            pos,
-            reason: pos.trailingStop !== null ? 'TRAILING_STOP' : 'STOP_LOSS',
-          });
-        } else if (pos.currentPrice <= pos.takeProfit) {
-          toClose.push({ pos, reason: 'TAKE_PROFIT' });
+      }
+
+      if (hitReason) {
+        if (pos.productType === 'CNC' && !ddpiEnabled) {
+          // NON-DDPI SEMI-AUTO MODE: Never call failing CDSL eDIS sell API; ping Priority-5 alerts every 2 mins until sold manually or /ack!
+          pos.pendingManualSell = true;
+          pos.manualSellReason = hitReason;
+          if (inNseHours && (!pos.lastSellAlertAtMs || Date.now() - pos.lastSellAlertAtMs >= 120_000)) {
+            pos.lastSellAlertAtMs = Date.now();
+            const gainPct = round2(((pos.currentPrice - pos.entryPrice) / pos.entryPrice) * 100);
+            const estNet = round2(
+              (pos.currentPrice - pos.entryPrice) * pos.qty - pos.entryChargesInr * 2
+            );
+            this.addRiskAudit({
+              symbol: pos.symbol,
+              side: 'SELL',
+              requestedQty: pos.qty,
+              approvedQty: 0,
+              strategyId: pos.strategyId,
+              decision: 'THROTTLED',
+              rule: 'NON_DDPI_MANUAL_SELL_ALERT',
+              reason: `Urgent Priority-5 SELL NOW alert sent for CNC ${pos.symbol} (${hitReason} @ ₹${pos.currentPrice}).`,
+            });
+            void sendTelegramAlert(
+              `🚨 SELL NOW IN UPSTOX APP (${hitReason})\n${pos.symbol} x ${pos.qty} shares (CNC)\nEntry: ₹${pos.entryPrice.toFixed(2)} -> LTP: ₹${pos.currentPrice.toFixed(2)} (${gainPct >= 0 ? '+' : ''}${gainPct.toFixed(2)}% | Est Net ${estNet >= 0 ? '+' : ''}₹${estNet.toFixed(0)})\nTrigger Level: ₹${(hitReason === 'TAKE_PROFIT' ? pos.takeProfit : activeStop).toFixed(2)}\nDDPI is OFF: open Upstox app, authorize CDSL TPIN & SELL all ${pos.qty} shares now!\n(Replies every 2m until sold or /ack ${pos.symbol})`
+            );
+          }
+        } else {
+          toClose.push({ pos, reason: hitReason });
         }
       }
     }
@@ -2268,8 +2564,18 @@ export class TradingEngine {
   }
 
   public async flattenAllPositions(reason: TradeRecord['exitReason']): Promise<void> {
+    const ddpiEnabled = Boolean(this.state.guardrails.ddpiEnabled);
     const ids = this.state.positions.map((p) => p.id);
     for (const id of ids) {
+      const pos = this.state.positions.find((p) => p.id === id);
+      if (pos && pos.productType === 'CNC' && !ddpiEnabled) {
+        pos.pendingManualSell = true;
+        pos.manualSellReason = reason;
+        void sendTelegramAlert(
+          `🚨 SELL NOW IN UPSTOX APP (${reason})\n${pos.symbol} x ${pos.qty} shares (CNC) — DDPI is OFF; sell manually in Upstox app.`
+        );
+        continue;
+      }
       await this.closePosition(id, reason);
     }
     await this.sweepLiveUpstoxMisPositions();
@@ -2305,7 +2611,7 @@ export class TradingEngine {
   }
 
   private async handleTelegramCommand(cmd: string, argsText: string): Promise<string> {
-    if (cmd === '/balance') {
+    if (cmd === '/balance' || cmd === '/holdings') {
       await this.syncUpstoxAccountAndQuotes();
     }
     const snap = this.getSnapshot();
@@ -2321,6 +2627,96 @@ export class TradingEngine {
       ].join('\n');
     }
 
+    if (cmd === '/research') {
+      const sym = argsText.trim().split(/\s+/)[0]?.toUpperCase();
+      if (!sym) return 'Usage: /research <NSE_SYMBOL> (e.g. /research CHENNPETRO)';
+      const dossier = await runInstitutionalResearch(sym);
+      if (!dossier) {
+        return `Could not load Screener.in / Daily chart data for ${sym}.`;
+      }
+      const f = dossier.fundamentals;
+      const t = dossier.technicals;
+      return [
+        `INSTITUTIONAL DOSSIER: ${dossier.symbol} (${dossier.sector})`,
+        `Verdict: ${dossier.verdict} | Conviction: ${dossier.convictionScore}/10`,
+        `Fundamentals (${dossier.fundamentalsScore}/3.5): ROE ${f.roePct}%, ROCE ${f.rocePct}%, Sales TTM ${f.salesGrowthTtmPct}%, Profit TTM ${f.profitGrowthTtmPct}%, CFO/PAT ${f.cfoToPatRatio ?? 'N/A'}x, D/E ${f.debtToEquity ?? 'N/A'}`,
+        `Ownership (${dossier.managementScore}/2.0): Prom ${f.promoterPct ?? 'N/A'}% (4Q ${f.promoterDelta4q ?? 0}%), FII+DII 4Q ${f.instDelta4q ?? 0}%`,
+        `Valuation (${dossier.valuationScore}/2.0): P/E ${f.pe} | BV ₹${f.bookValue}`,
+        `Technicals (${dossier.technicalScore}/2.5): ${t?.phase ?? 'UNKNOWN'} | LTP ₹${t?.ltp ?? f.currentPrice} | RSI ${t?.rsi14 ?? '-'} | Setup ${t?.swingSetup ?? 'WAIT'}`,
+        `Interesting Buy Level: ₹${dossier.interestingPriceInr}`,
+        `Risks: ${dossier.redFlags.length > 0 ? dossier.redFlags.join('; ') : dossier.riskFactors.join('; ')}`,
+      ].join('\n');
+    }
+
+    if (cmd === '/holdings') {
+      const hRes = await fetchUpstoxHoldings();
+      const lines = [
+        `PORTFOLIO & DEMAT HOLDINGS (${snap.guardrails.productType}, DDPI=${snap.guardrails.ddpiEnabled ? 'ON' : 'OFF'})`,
+        `Tracked Active (${snap.positions.length}/${snap.guardrails.maxOpenPositions}):`,
+      ];
+      if (snap.positions.length === 0) {
+        lines.push('- None');
+      } else {
+        for (const p of snap.positions) {
+          lines.push(
+            `- ${p.symbol} x${p.qty} (${p.productType}) | ₹${p.entryPrice}->₹${p.currentPrice} | SL ₹${(p.trailingStop ?? p.stopLoss).toFixed(1)} | Tgt ₹${p.takeProfit.toFixed(1)}${p.pendingManualSell ? ' [SELL NOW!]' : ''}`
+          );
+        }
+      }
+      if (hRes.ok && hRes.holdings.length > 0) {
+        lines.push('CDSL Demat Holdings:');
+        for (const h of hRes.holdings) {
+          lines.push(`- ${h.symbol}: qty=${h.quantity} (T1=${h.t1Quantity}), avg=₹${h.averagePrice.toFixed(1)}`);
+        }
+      }
+      return lines.join('\n');
+    }
+
+    if (cmd === '/ack') {
+      const sym = argsText.trim().split(/\s+/)[0]?.toUpperCase();
+      if (!sym) return 'Usage: /ack <SYMBOL>';
+      let acked = false;
+      this.state.positions = this.state.positions.map((p) => {
+        if (p.symbol.toUpperCase() === sym && p.pendingManualSell) {
+          acked = true;
+          return { ...p, pendingManualSell: false, lastSellAlertAtMs: Date.now() };
+        }
+        return p;
+      });
+      if (acked) this.persistState();
+      return acked
+        ? `Acknowledged manual sell alert for ${sym}. Priority-5 reminders paused (holding sync reconciles automatically on next Upstox refresh).`
+        : `No pending manual sell alert active for ${sym}.`;
+    }
+
+    if (cmd === '/swingscan') {
+      const eqCap =
+        snap.upstoxLiveBalanceInr !== null && snap.upstoxLiveBalanceInr > 500
+          ? snap.upstoxLiveBalanceInr
+          : snap.currentEquityInr > 500
+            ? snap.currentEquityInr
+            : 9500;
+      const sampleSyms = [
+        'CHENNPETRO', 'RBLBANK', 'BEL', 'CDSL', 'FEDERALBNK', 'BANKBARODA',
+        'PNB', 'CANBK', 'TATAPOWER', 'IRCTC', 'RVNL', 'RECLTD', 'PFC', 'SBIN', 'INFY',
+      ];
+      const matches: string[] = [];
+      for (const s of sampleSyms) {
+        if (this.heldDematSymbols.has(s) || snap.positions.some((p) => p.symbol === s)) continue;
+        const d = getCachedDossier(s) || (await runInstitutionalResearch(s, undefined, false));
+        if (!d || !d.technicals) continue;
+        if (d.technicals.ltp <= eqCap && (d.verdict === 'BUY' || d.technicals.swingSetup)) {
+          matches.push(
+            `${d.symbol}: ${d.verdict} ${d.convictionScore}/10 | LTP ₹${d.technicals.ltp} | ${d.technicals.phase} ${d.technicals.swingSetup ?? ''}`
+          );
+        }
+        if (matches.length >= 6) break;
+      }
+      return matches.length > 0
+        ? `SWING SCAN (Budget ≤ ₹${Math.round(eqCap)}):\n${matches.join('\n')}`
+        : `SWING SCAN (Budget ≤ ₹${Math.round(eqCap)}): No high-conviction Stage-2 BUY setups right now (strict quality filter active).`;
+    }
+
     if (cmd === '/status' || cmd === '/balance' || cmd === '/start') {
       const balStr =
         snap.upstoxLiveBalanceInr !== null
@@ -2333,17 +2729,16 @@ export class TradingEngine {
           ? snap.positions
               .map(
                 (p) =>
-                  `${p.symbol} ${p.qty}qty | Entry ₹${p.entryPrice.toFixed(1)} -> LTP ₹${p.currentPrice.toFixed(1)} | MTM ${p.unrealizedPnlInr >= 0 ? '+' : ''}₹${p.unrealizedPnlInr.toFixed(2)}`
+                  `${p.symbol} ${p.qty}qty (${p.productType}) | ₹${p.entryPrice.toFixed(1)}->₹${p.currentPrice.toFixed(1)} | MTM ${p.unrealizedPnlInr >= 0 ? '+' : ''}₹${p.unrealizedPnlInr.toFixed(0)}${p.pendingManualSell ? ' [SELL NOW!]' : ''}`
               )
               .join('\n')
           : 'None';
       return [
-        `ARTHA QUANT [${snap.status}]`,
-        `Upstox Live Balance: ${balStr}`,
+        `ARTHA QUANT [${snap.status}] (${snap.guardrails.productType} Swing)`,
+        `Upstox Live Balance: ${balStr} | DDPI=${snap.guardrails.ddpiEnabled ? 'ON' : 'OFF'}`,
         `Peak Equity: ₹${snap.peakEquityInr.toLocaleString('en-IN')} | Floor: ₹${snap.survivalFloorInr}`,
-        `Daily Net PnL: ${snap.dailyPnlInr >= 0 ? '+' : ''}₹${snap.dailyPnlInr.toFixed(2)} (Fees ₹${snap.totalChargesPaidInr.toFixed(2)})`,
+        `Realized Net PnL: ${snap.totalRealizedPnlInr >= 0 ? '+' : ''}₹${snap.totalRealizedPnlInr.toFixed(2)}`,
         `NIFTY 50: ${snap.session.nifty50 || '-'} | India VIX: ${snap.session.indiaVix.toFixed(1)} | ${snap.session.phase}`,
-        `News Macro: ${snap.newsDigest?.macroSentiment || 'NEUTRAL'} (${snap.newsDigest?.headlines.length ?? 0} headlines)`,
         `Open Slot (${snap.positions.length}/${snap.guardrails.maxOpenPositions}): ${posLine}`,
         `AWS Server: ${health.rssMb} MB RSS | CPU ${health.cpuLoadPct}%`,
       ].join('\n');
@@ -2396,9 +2791,12 @@ export class TradingEngine {
       if (!ex.ok) {
         return `Upstox code exchange failed: ${ex.error}`;
       }
+      const wasPaused = this.state.status === 'PAUSED';
       this.markTokenApprovedToday();
       await this.syncUpstoxAccountAndQuotes();
-      this.resumeAutonomous();
+      if (!wasPaused) {
+        this.resumeAutonomous();
+      }
       const after = this.getSnapshot();
       return `TOKEN CONNECTED!\nLive Balance: ${
         after.upstoxLiveBalanceInr !== null
@@ -2413,12 +2811,15 @@ export class TradingEngine {
         return 'Usage: /token <upstox_access_token>';
       }
       saveUpstoxAccessToken(cleanToken);
+      const wasPaused = this.state.status === 'PAUSED';
       this.markTokenApprovedToday();
       const sync = await this.syncUpstoxAccountAndQuotes();
       if (!sync.ok) {
         return `Token saved, verify warning: ${sync.error}`;
       }
-      this.resumeAutonomous();
+      if (!wasPaused) {
+        this.resumeAutonomous();
+      }
       const after = this.getSnapshot();
       return `TOKEN ACTIVE!\nLive Balance: ${
         after.upstoxLiveBalanceInr !== null
@@ -2437,17 +2838,17 @@ export class TradingEngine {
     }
     if (cmd === '/kill') {
       await this.killSwitch('Emergency Kill-Switch activated from mobile command.');
-      return 'EMERGENCY KILL-SWITCH EXECUTED. All live positions flattened & engine halted.';
+      return 'EMERGENCY KILL-SWITCH EXECUTED. All eligible positions flattened / alerts fired & engine halted.';
     }
 
     return [
       'Artha Quant Phone Commands:',
-      '/status - Live balance, equity, Nifty, VIX & position',
-      '/balance - Force instant Upstox ₹ balance sync',
-      '/login - Get 1-tap Upstox login link for phone',
-      '/code <url_or_code> - Exchange Upstox redirect code',
-      '/prompt - Send WhatsApp 1-tap Upstox approval prompt',
-      '/pause | /resume | /kill - Bot controls',
+      '/status | /balance | /holdings - Equity, Demat holdings & MTM',
+      '/research <SYMBOL> - Full 20Y Screener + Technical institutional dossier',
+      '/swingscan - Top affordable Screener BUY setups',
+      '/ack <SYMBOL> - Acknowledge manual CDSL sell alert',
+      '/login | /prompt | /code <url> - Upstox daily approval',
+      '/pause | /resume | /kill - Engine controls',
     ].join('\n');
   }
 
@@ -2660,7 +3061,9 @@ export class TradingEngine {
     if (this.state.positions.length >= this.state.guardrails.maxOpenPositions) {
       return;
     }
-    // Block new intraday entries within 10 mins of autoSquareoffIst (14:55 IST cutoff before 15:05 squareoff)
+    const isCncSwingMode = this.state.guardrails.productType === 'CNC';
+
+    // Timing gate: avoid 09:15–09:19 opening noise; CNC swings can enter up to 15:24 IST, MIS cuts off 10m before autoSquareoffIst
     const istParts = new Intl.DateTimeFormat('en-GB', {
       timeZone: 'Asia/Kolkata',
       hour: '2-digit',
@@ -2671,9 +3074,9 @@ export class TradingEngine {
     const mm = Number(istParts.find((p) => p.type === 'minute')?.value || '0');
     const nowMins = hh * 60 + mm;
     const [sqH, sqM] = this.state.guardrails.autoSquareoffIst.split(':').map(Number);
-    const sqMins = (Number.isFinite(sqH) ? sqH : 15) * 60 + (Number.isFinite(sqM) ? sqM : 5);
-    // Avoid first 5 minutes opening-bell volatility spikes (09:15–09:19 IST) and final 10 minutes before squareoff
-    if (canExecuteOrders && (nowMins < 9 * 60 + 20 || nowMins >= sqMins - 10)) {
+    const sqMins = (Number.isFinite(sqH) ? sqH : 15) * 60 + (Number.isFinite(sqM) ? sqM : 0);
+    const entryCutoffMins = isCncSwingMode ? 15 * 60 + 24 : sqMins - 10;
+    if (canExecuteOrders && (nowMins < 9 * 60 + 20 || nowMins >= entryCutoffMins)) {
       return;
     }
 
@@ -2684,8 +3087,8 @@ export class TradingEngine {
         ? ((this.state.nifty50 - this.state.niftyBase) / this.state.niftyBase) * 100
         : 0;
 
-    // 1. Check NIFTY 50 Index Option Buying (BUY CE when bullish, BUY PE when bearish — NEVER Option Writing)
-    if (this.state.guardrails.allowIndexOptions !== false) {
+    // 1. Optional NIFTY Index Option Buying (disabled by default in CNC swing mode)
+    if (!isCncSwingMode && this.state.guardrails.allowIndexOptions === true) {
       const liveTickersTotal = Math.max(12, this.state.tickers.filter((t) => t.ltp > 0).length);
       const minBreadth = Math.max(5, Math.round(liveTickersTotal * 0.42));
       const strongBreadth = Math.max(7, Math.round(liveTickersTotal * 0.58));
@@ -2778,6 +3181,7 @@ export class TradingEngine {
             canExecuteOrders,
             signalConfidence: optConfidence,
             tradedTodaySymbols: this.getTodayTradedSymbols(),
+            heldDematSymbols: Array.from(this.heldDematSymbols),
           });
 
           this.addRiskAudit({
@@ -2836,27 +3240,55 @@ export class TradingEngine {
       }
     }
 
-    // 2. Otherwise evaluate Long-Only Equity BUY signals across up to maxOpenPositions slots (never duplicate same symbol same day)
+    // 2. Evaluate Long-Only Equity BUY signals (CNC Institutional Swing OR MIS Intraday; zero short-selling, zero duplicate Demat holdings)
     if (Date.now() < this.marginCooldownUntilMs) return;
 
+    const liveEq = this.computeEquityMetrics();
+    const effectiveAvailNow =
+      this.state.upstoxLiveBalanceInr !== null
+        ? Math.min(liveEq.availableMargin, this.state.upstoxLiveBalanceInr)
+        : liveEq.availableMargin;
+
     const candidates = this.state.tickers
-      .filter((t) => t.ltp > 0 && t.signal !== null && t.signalSide === 'BUY')
+      .filter(
+        (t) =>
+          t.ltp > 0 &&
+          t.ltp <= effectiveAvailNow * 0.98 &&
+          t.signal !== null &&
+          t.signalSide === 'BUY' &&
+          !this.heldDematSymbols.has(t.symbol.toUpperCase())
+      )
       .sort((a, b) => b.signalConfidence - a.signalConfidence);
 
     if (candidates.length === 0) return;
 
-    for (const top of candidates.slice(0, 15)) {
+    // Fetch live Demat holdings one extra time right before placing any buy order to guarantee zero cross-day duplicates
+    if (isCncSwingMode) {
+      const freshHoldings = await fetchUpstoxHoldings();
+      if (freshHoldings.ok) {
+        this.heldDematSymbols.clear();
+        for (const h of freshHoldings.holdings) {
+          if (h.totalQty > 0) this.heldDematSymbols.add(h.symbol.toUpperCase());
+        }
+      }
+    }
+
+    for (const top of candidates.slice(0, 12)) {
       if (this.state.positions.length >= this.state.guardrails.maxOpenPositions) {
         break;
+      }
+      if (this.heldDematSymbols.has(top.symbol.toUpperCase())) {
+        continue;
       }
       if (Date.now() < (this.orderRejectedUntilMs.get(top.symbol) ?? 0)) {
         continue;
       }
-      const liveEq = this.computeEquityMetrics();
+
+      const eqNow = this.computeEquityMetrics();
       const effectiveAvailableMargin =
         this.state.upstoxLiveBalanceInr !== null
-          ? Math.min(liveEq.availableMargin, this.state.upstoxLiveBalanceInr)
-          : liveEq.availableMargin;
+          ? Math.min(eqNow.availableMargin, this.state.upstoxLiveBalanceInr)
+          : eqNow.availableMargin;
       if (effectiveAvailableMargin < top.ltp) {
         continue;
       }
@@ -2866,7 +3298,7 @@ export class TradingEngine {
         continue;
       }
 
-      if (niftyChg <= -0.85 && strat.id !== 'MEAN_REVERSION') {
+      if (niftyChg <= -1.2 && strat.id !== 'MEAN_REVERSION') {
         this.addRiskAudit({
           symbol: top.symbol,
           side: 'BUY',
@@ -2917,46 +3349,99 @@ export class TradingEngine {
         continue;
       }
 
-      const side: OrderSide = 'BUY';
-      const atrStopDistance = Math.max(top.atr14 * strat.stopLossAtrMult, top.ltp * 0.005);
-      const entryClock = this.getIstClock();
-      const or = this.openingRanges.get(top.symbol);
-
-      // Anchor ORB_VWAP stop to the 15-min Opening Range midpoint when valid and risk-bounded
-      let stopDistance = atrStopDistance;
-      if (
-        strat.id === 'ORB_VWAP' &&
-        or &&
-        or.istDate === entryClock.istDateStr &&
-        or.orMid > 0 &&
-        or.orMid < top.ltp
-      ) {
-        const orMidDist = top.ltp - or.orMid;
-        const maxBoundedOrStop = Math.max(atrStopDistance * 1.35, top.ltp * 0.02);
-        const minBoundedOrStop = top.ltp * 0.004;
-        if (orMidDist >= minBoundedOrStop) {
-          stopDistance = Math.min(maxBoundedOrStop, orMidDist);
+      // Mandatory Screener.in 20Y Institutional Research Gate for Swing Entries
+      let dossierSummary = top.institutionalSummary;
+      let dossierScore = top.institutionalScore;
+      let dailyCandles = this.dailyCandlesMap.get(top.symbol);
+      if (strat.id === 'SWING_BREAKOUT' || strat.id === 'SWING_PULLBACK' || isCncSwingMode) {
+        if (!dailyCandles || dailyCandles.length < 60) {
+          dailyCandles = await fetchDailySwingCandles(top.symbol);
+          if (dailyCandles.length > 0) this.dailyCandlesMap.set(top.symbol, dailyCandles);
         }
+        const dossier = await runInstitutionalResearch(top.symbol, top.ltp, true);
+        if (!dossier || dossier.verdict !== 'BUY' || dossier.convictionScore < 7.0) {
+          this.orderRejectedUntilMs.set(top.symbol, Date.now() + 300_000);
+          this.addRiskAudit({
+            symbol: top.symbol,
+            side: 'BUY',
+            requestedQty: 0,
+            approvedQty: 0,
+            strategyId: strat.id,
+            decision: 'REJECTED',
+            rule: 'SCREENER_INSTITUTIONAL_GATE',
+            reason: dossier
+              ? `Blocked ${top.symbol}: ${dossier.summaryLine}`
+              : `Blocked ${top.symbol}: Screener.in fundamental dossier unavailable.`,
+          });
+          continue;
+        }
+        dossierScore = dossier.convictionScore;
+        dossierSummary = dossier.summaryLine;
       }
 
-      const targetDistance = Math.max(top.atr14 * strat.targetAtrMult, stopDistance * 1.85);
-      const stopLoss = round2(top.ltp - stopDistance);
+      const side: OrderSide = 'BUY';
+      const entryClock = this.getIstClock();
+      let stopDistance: number;
+      let targetDistance: number;
+
+      if (strat.id === 'SWING_BREAKOUT' || strat.id === 'SWING_PULLBACK' || isCncSwingMode) {
+        const tech = dailyCandles ? analyzeDailyTechnicalStructure(dailyCandles, top.ltp) : null;
+        const dailyAtr = tech?.dailyAtr14 ?? Math.max(top.atr14 * 2, top.ltp * 0.024);
+        stopDistance = Math.min(
+          top.ltp * 0.075,
+          Math.max(dailyAtr * strat.stopLossAtrMult, top.ltp * 0.055)
+        );
+        targetDistance = Math.max(dailyAtr * strat.targetAtrMult, top.ltp * 0.2);
+      } else {
+        const atrStopDistance = Math.max(top.atr14 * strat.stopLossAtrMult, top.ltp * 0.005);
+        const or = this.openingRanges.get(top.symbol);
+        stopDistance = atrStopDistance;
+        if (
+          strat.id === 'ORB_VWAP' &&
+          or &&
+          or.istDate === entryClock.istDateStr &&
+          or.orMid > 0 &&
+          or.orMid < top.ltp
+        ) {
+          const orMidDist = top.ltp - or.orMid;
+          const maxBoundedOrStop = Math.max(atrStopDistance * 1.35, top.ltp * 0.02);
+          const minBoundedOrStop = top.ltp * 0.004;
+          if (orMidDist >= minBoundedOrStop) {
+            stopDistance = Math.min(maxBoundedOrStop, orMidDist);
+          }
+        }
+        targetDistance = Math.max(top.atr14 * strat.targetAtrMult, stopDistance * 1.85);
+      }
+
+      const stopLoss = round2(Math.max(1, top.ltp - stopDistance));
       const takeProfit = round2(top.ltp + targetDistance);
 
-      const pctRiskInr = liveEq.currentEquity * (this.state.guardrails.riskPerTradePct / 100);
-      const clampedRiskInr =
-        liveEq.currentEquity >= 4000
-          ? Math.min(2000, Math.max(1000, pctRiskInr))
-          : Math.max(250, pctRiskInr);
-      const rawTargetRiskInr = clampedRiskInr * (strat.capitalWeightPct / 35) * aiScalar;
-      const riskBasedQty = Math.max(1, Math.floor(rawTargetRiskInr / stopDistance));
-
-      // Conviction scaling (1.0x zero-margin cash only): high-confidence signals deploy up to maxSingleStockWeightPct of available cash
-      let requestedQty = riskBasedQty;
-      if (top.signalConfidence >= 80 && indiaVix < this.state.guardrails.vixThrottleThreshold) {
-        const cashShare = Math.min(1.0, 0.55 + ((top.signalConfidence - 80) / 15) * 0.45) * aiScalar;
-        const convictionQty = Math.floor((effectiveAvailableMargin * cashShare) / top.ltp);
-        requestedQty = Math.max(riskBasedQty, convictionQty);
+      let requestedQty: number;
+      if (isCncSwingMode) {
+        const slotShare =
+          this.state.guardrails.maxOpenPositions > 1 && this.state.positions.length === 0
+            ? 0.55
+            : 0.92;
+        const swingBudget = Math.min(
+          effectiveAvailableMargin * 0.96,
+          eqNow.currentEquity * slotShare * aiScalar
+        );
+        requestedQty = Math.max(1, Math.floor(swingBudget / top.ltp));
+      } else {
+        const pctRiskInr = eqNow.currentEquity * (this.state.guardrails.riskPerTradePct / 100);
+        const clampedRiskInr =
+          eqNow.currentEquity >= 4000
+            ? Math.min(2000, Math.max(1000, pctRiskInr))
+            : Math.max(250, pctRiskInr);
+        const rawTargetRiskInr = clampedRiskInr * (strat.capitalWeightPct / 35) * aiScalar;
+        const riskBasedQty = Math.max(1, Math.floor(rawTargetRiskInr / stopDistance));
+        requestedQty = riskBasedQty;
+        if (top.signalConfidence >= 80 && indiaVix < this.state.guardrails.vixThrottleThreshold) {
+          const cashShare =
+            Math.min(1.0, 0.55 + ((top.signalConfidence - 80) / 15) * 0.45) * aiScalar;
+          const convictionQty = Math.floor((effectiveAvailableMargin * cashShare) / top.ltp);
+          requestedQty = Math.max(riskBasedQty, convictionQty);
+        }
       }
 
       const riskResult = evaluatePreTradeRisk({
@@ -2969,16 +3454,17 @@ export class TradingEngine {
         stopLossPrice: stopLoss,
         takeProfitPrice: takeProfit,
         strategyId: strat.id,
-        currentEquityInr: liveEq.currentEquity,
+        currentEquityInr: eqNow.currentEquity,
         peakEquityInr: this.state.peakEquityInr,
         availableMarginInr: effectiveAvailableMargin,
-        dailyPnlInr: this.state.dailyPnlInr + liveEq.unrealizedPnl,
+        dailyPnlInr: this.state.dailyPnlInr + eqNow.unrealizedPnl,
         openPositions: this.state.positions,
         recentOrderTimestamps: this.recentOrderTimestamps,
         indiaVix,
         canExecuteOrders,
         signalConfidence: top.signalConfidence,
         tradedTodaySymbols: this.getTodayTradedSymbols(),
+        heldDematSymbols: Array.from(this.heldDematSymbols),
       });
 
       this.addRiskAudit({
@@ -2996,7 +3482,6 @@ export class TradingEngine {
         continue;
       }
 
-      // Time Machine Pre-Trade Odds Gate (2,000x empirical bootstrap + 60-day 5m replay net of Upstox fees)
       const tm = await runTimeMachineGate({
         symbol: top.symbol,
         strategyId: strat.id,
@@ -3009,6 +3494,7 @@ export class TradingEngine {
         istDateStr: entryClock.istDateStr,
         istMinutesNow: entryClock.totalMins,
         squareoffMins: sqMins,
+        dailyCandles,
       });
 
       if (!tm.allowed) {
@@ -3068,6 +3554,7 @@ export class TradingEngine {
       }
 
       this.recentOrderTimestamps.push(Date.now());
+      this.heldDematSymbols.add(top.symbol.toUpperCase());
       this.state.positions.push({
         id: fill.orderId,
         symbol: top.symbol,
@@ -3086,10 +3573,15 @@ export class TradingEngine {
         entryChargesInr: fill.chargesInr,
         unrealizedPnlInr: round2(-fill.chargesInr),
         riskAmountInr: round2(Math.abs(fill.executedPrice - stopLoss) * fill.qty),
+        highestPriceSeen: fill.executedPrice,
+        institutionalScore: dossierScore,
+        institutionalSummary: dossierSummary,
         openedAt: new Date().toISOString(),
       });
       void sendTelegramAlert(
-        `BUY ORDER FILLED (${strat.id})\n${top.symbol} x ${fill.qty} @ ₹${fill.executedPrice.toFixed(2)}\nStop Loss: ₹${stopLoss.toFixed(1)} | Target: ₹${takeProfit.toFixed(1)}\nEntry Fees: ₹${fill.chargesInr.toFixed(2)}`
+        `AUTO-BUY ${this.state.guardrails.productType} EXECUTED (${strat.id})\n${top.symbol} x ${fill.qty} shares @ ₹${fill.executedPrice.toFixed(2)}\nStop Loss: ₹${stopLoss.toFixed(1)} | Swing Target: ₹${takeProfit.toFixed(1)}${
+          dossierScore ? `\nScreener Conviction: ${dossierScore}/10 BUY` : ''
+        }\n${this.state.guardrails.ddpiEnabled ? 'DDPI ON: Auto-sell armed.' : 'DDPI OFF: Bot will ping SELL NOW when target/stop hits.'}`
       );
     }
   }

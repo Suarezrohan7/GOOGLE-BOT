@@ -40,21 +40,20 @@ export function AuditArchitectureView({ state }: AuditArchitectureViewProps) {
 
         <div className="mt-4 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
           <div className="bg-[#090E17] border border-slate-800 rounded p-3.5">
-            <div className="font-semibold text-emerald-400">01. Long-Only Survival Firewall</div>
+            <div className="font-semibold text-emerald-400">01. Long-Only &amp; Demat Firewall</div>
             <p className="mt-1.5 text-slate-400 leading-relaxed">
-              11 deterministic pre-trade checks run on the Express server before any Upstox order
-              leaves: Long-Only BUY Gate (zero short selling), Up to 3 Concurrent Slots with No
-              Same-Day Re-entry (never buys the same stock twice in a day), 25% Survival Floor,
-              ₹1,000–₹2,000 ATR Sizing, and VWAP Price Collar.
+              Pre-trade firewall runs before every Upstox order leaves: Long-Only BUY Gate (zero
+              short selling), Cross-Day Demat Holdings Check (never re-buys a stock already held in
+              your Demat), concentrated CNC sizing, and breakout collar.
             </p>
           </div>
 
           <div className="bg-[#090E17] border border-slate-800 rounded p-3.5">
-            <div className="font-semibold text-amber-400">02. Self-Healing &amp; Fee Cover</div>
+            <div className="font-semibold text-amber-400">02. Screener Research &amp; Exits</div>
             <p className="mt-1.5 text-slate-400 leading-relaxed">
-              Allocates 1.0x Cash-Only capital across diversified signals (max 60% per stock,
-              expected profit &gt; 1.1x round-trip Upstox fees) with +0.60R fee-covered breakeven
-              locks, automated 3s position reconciliation, and urgent MARKET stop exits.
+              Scores Screener.in fundamentals, promoter/FII flows, and Stage-2 Daily chart
+              structure (min 6.8/10 BUY), trails stops from +5% gain, and fires Priority-5 SELL NOW
+              phone alerts when CDSL DDPI is off.
             </p>
           </div>
 
@@ -62,7 +61,7 @@ export function AuditArchitectureView({ state }: AuditArchitectureViewProps) {
             <div className="font-semibold text-sky-400">03. Quant Regime Supervisor</div>
             <p className="mt-1.5 text-slate-400 leading-relaxed">
               Runs locally with zero paid AI keys required: evaluates NSE breadth, India VIX, and
-              survival headroom to scale sizing (0.25x–1.0x) and veto crowded traps—never able to
+              survival headroom to scale sizing (0.25x–1.0x) and veto weak setups—never able to
               loosen hard risk limits.
             </p>
           </div>
@@ -70,9 +69,9 @@ export function AuditArchitectureView({ state }: AuditArchitectureViewProps) {
           <div className="bg-[#090E17] border border-slate-800 rounded p-3.5">
             <div className="font-semibold text-slate-100">04. NSE Official Calendar &amp; AWS IP</div>
             <p className="mt-1.5 text-slate-400 leading-relaxed">
-              Synchronizes official NSE trading holidays and IST market phases (09:00 Pre-Open,
-              09:15 Live, 15:00 MIS Auto-Squareoff, 15:30 Close) with AWS static IP readiness for
-              Upstox HFT execution.
+              Synchronizes official NSE trading holidays and IST market phases (09:15 Open, 15:24
+              CNC entry cutoff, 15:30 Close) plus Upstox holdings reconciliation and 1-Tap daily
+              WhatsApp auth.
             </p>
           </div>
         </div>

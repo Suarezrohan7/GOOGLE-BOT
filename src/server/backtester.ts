@@ -80,6 +80,8 @@ export async function runUpstoxHistoricalBacktest(
     ORB_VWAP: { name: 'ORB + VWAP Momentum', trades: 0, wins: 0, netPnl: 0 },
     MEAN_REVERSION: { name: 'Bollinger Z-Score Reversion', trades: 0, wins: 0, netPnl: 0 },
     PAIRS_SPREAD: { name: 'Sector Pairs Spread', trades: 0, wins: 0, netPnl: 0 },
+    SWING_BREAKOUT: { name: 'Screener Swing Breakout (CNC)', trades: 0, wins: 0, netPnl: 0 },
+    SWING_PULLBACK: { name: 'Screener Swing Pullback (CNC)', trades: 0, wins: 0, netPnl: 0 },
   };
 
   const dailyReturns: number[] = [];

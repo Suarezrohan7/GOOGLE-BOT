@@ -30,6 +30,7 @@ export interface RiskCheckInput {
   canExecuteOrders: boolean;
   signalConfidence?: number;
   tradedTodaySymbols?: string[];
+  heldDematSymbols?: string[];
 }
 
 export interface RiskCheckResult {
@@ -163,8 +164,9 @@ export function evaluatePreTradeRisk(input: RiskCheckInput): RiskCheckResult {
     };
   }
 
-  // 5. Duplicate symbol check (active OR already bought & closed earlier today)
-  if (openPositions.some((p) => p.symbol === ticker.symbol)) {
+  // 5. Duplicate symbol check (active position, settled/T+1 Demat holding, OR traded today)
+  const symUpper = ticker.symbol.toUpperCase();
+  if (openPositions.some((p) => p.symbol.toUpperCase() === symUpper)) {
     return {
       decision: 'REJECTED',
       approved: false,
@@ -174,7 +176,17 @@ export function evaluatePreTradeRisk(input: RiskCheckInput): RiskCheckResult {
     };
   }
 
-  if (input.tradedTodaySymbols?.includes(ticker.symbol)) {
+  if (input.heldDematSymbols?.some((s) => s.toUpperCase() === symUpper)) {
+    return {
+      decision: 'REJECTED',
+      approved: false,
+      approvedQty: 0,
+      rule: 'DUPLICATE_DEMAT_HOLDING',
+      reason: `${ticker.symbol} is already held in your Upstox Demat / T+1 holdings; cross-day duplicate buy blocked.`,
+    };
+  }
+
+  if (input.tradedTodaySymbols?.some((s) => s.toUpperCase() === symUpper)) {
     return {
       decision: 'REJECTED',
       approved: false,
@@ -207,15 +219,21 @@ export function evaluatePreTradeRisk(input: RiskCheckInput): RiskCheckResult {
     };
   }
 
-  // 8. Fat-finger / VWAP deviation collar
-  const vwapDeviationPct = Math.abs((ticker.ltp - ticker.vwap) / ticker.vwap) * 100;
-  if (vwapDeviationPct > 3.5) {
+  // 8. Fat-finger / VWAP deviation collar (wider 7.5% tolerance on CNC swing breakouts)
+  const isSwingTrade =
+    guardrails.productType === 'CNC' ||
+    input.strategyId === 'SWING_BREAKOUT' ||
+    input.strategyId === 'SWING_PULLBACK';
+  const maxVwapCollarPct = isSwingTrade ? 7.5 : 3.5;
+  const vwapDeviationPct =
+    ticker.vwap > 0 ? Math.abs((ticker.ltp - ticker.vwap) / ticker.vwap) * 100 : 0;
+  if (vwapDeviationPct > maxVwapCollarPct) {
     return {
       decision: 'REJECTED',
       approved: false,
       approvedQty: 0,
       rule: 'FAT_FINGER_PRICE_COLLAR',
-      reason: `LTP deviates ${vwapDeviationPct.toFixed(2)}% from VWAP (>3.5% collar).`,
+      reason: `LTP deviates ${vwapDeviationPct.toFixed(2)}% from VWAP (>${maxVwapCollarPct}% collar).`,
     };
   }
 
@@ -237,18 +255,20 @@ export function evaluatePreTradeRisk(input: RiskCheckInput): RiskCheckResult {
   const conviction = input.signalConfidence ?? ticker.signalConfidence ?? 65;
 
   const vixMultiplier = indiaVix >= guardrails.vixThrottleThreshold ? 0.5 : 1.0;
-  // On A+ Equity setups (>=80 confidence, calm VIX), allow 1.25x headroom; enforce ₹1,000–₹2,000 stop-risk envelope when capital supports it
   const convictionRiskBoost =
-    !isOptionBuy && conviction >= 80 && indiaVix < guardrails.vixThrottleThreshold ? 1.25 : 1.0;
+    !isOptionBuy && conviction >= 78 && indiaVix < guardrails.vixThrottleThreshold ? 1.25 : 1.0;
   const pctRiskInr = currentEquityInr * (guardrails.riskPerTradePct / 100);
   const clampedDollarRiskInr =
     currentEquityInr >= 4000
-      ? Math.min(2000, Math.max(1000, pctRiskInr))
+      ? Math.min(isSwingTrade ? Math.max(2000, pctRiskInr * 1.2) : 2000, Math.max(750, pctRiskInr))
       : Math.max(250, pctRiskInr);
   const maxRiskInr = clampedDollarRiskInr * vixMultiplier * convictionRiskBoost;
-  const riskCappedQty = Math.floor(maxRiskInr / stopDistance);
+  const riskCappedQty = Math.max(
+    isSwingTrade && availableMarginInr >= ticker.ltp && stopDistance <= maxRiskInr * 1.25 ? 1 : 0,
+    Math.floor(maxRiskInr / stopDistance)
+  );
 
-  // Single-position cap (defaults to 100% of live equity for high-conviction 1-slot cash deployment)
+  // Single-position cap
   const maxStockNotionalInr =
     currentEquityInr * (guardrails.maxSingleStockWeightPct / 100);
   const weightCappedQty = Math.floor(maxStockNotionalInr / ticker.ltp);

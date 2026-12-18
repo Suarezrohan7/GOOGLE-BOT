@@ -45,6 +45,7 @@ export interface TimeMachineInput {
   istDateStr: string;
   istMinutesNow: number;
   squareoffMins?: number;
+  dailyCandles?: Array<{ open: number; high: number; low: number; close: number }>;
 }
 
 export interface TimeMachineResult {
@@ -136,7 +137,6 @@ export function buildProfileFromCandles(
 
   for (const [date, bars] of byDate.entries()) {
     bars.sort((a, b) => a.minOfDay - b.minOfDay);
-    // Deduplicate overlapping chunk boundaries by minOfDay
     const deduped: CandleTuple[] = [];
     for (const b of bars) {
       if (deduped.length === 0 || deduped[deduped.length - 1].minOfDay !== b.minOfDay) {
@@ -195,7 +195,6 @@ async function getOrFetchSymbolProfile(
   const cacheKey = `${symbol}|${istDateStr}`;
   const cached = profileCache.get(cacheKey);
   if (cached) {
-    // Refresh LRU position
     profileCache.delete(cacheKey);
     profileCache.set(cacheKey, cached);
     return cached;
@@ -248,6 +247,179 @@ async function getOrFetchSymbolProfile(
   }
 }
 
+function evaluateMultiDaySwingGate(input: TimeMachineInput): TimeMachineResult {
+  const {
+    symbol,
+    strategyId,
+    entryPrice,
+    stopLoss,
+    takeProfit,
+    qty,
+    productType,
+    instrumentType = 'EQUITY',
+    istDateStr,
+    dailyCandles = [],
+  } = input;
+
+  const entryChg = calculateIndianTransactionCosts(
+    entryPrice,
+    qty,
+    'BUY',
+    productType,
+    instrumentType
+  ).totalChargesInr;
+  const exitChg = calculateIndianTransactionCosts(
+    entryPrice,
+    qty,
+    'SELL',
+    productType,
+    instrumentType
+  ).totalChargesInr;
+  const roundTripFeesInr = round2(entryChg + exitChg);
+
+  if (dailyCandles.length < 40) {
+    return {
+      checked: false,
+      allowed: true,
+      targetFirstPct: 0,
+      stopFirstPct: 0,
+      openAtClosePct: 0,
+      expectedGrossPnlInr: 0,
+      expectedNetPnlInr: 0,
+      roundTripFeesInr,
+      histFired: 0,
+      histWins: 0,
+      histStops: 0,
+      summary: 'Swing TM bypassed (<40 daily bars)',
+      reason: `Swing Time Machine bypassed for ${symbol}: awaiting more daily history.`,
+    };
+  }
+
+  const stopDistPct = Math.max(0.02, (entryPrice - stopLoss) / entryPrice);
+  const targetDistPct = Math.max(0.06, (takeProfit - entryPrice) / entryPrice);
+
+  // Replay historical 25-day forward swing windows on real trailing 1Y daily bars
+  let histFired = 0;
+  let histWins = 0;
+  let histStops = 0;
+  let histRetSum = 0;
+
+  for (let i = 20; i < dailyCandles.length - 25; i++) {
+    const prev20High = Math.max(...dailyCandles.slice(i - 20, i).map((c) => c.high));
+    const cur = dailyCandles[i];
+    const ma20 = dailyCandles.slice(i - 20, i).reduce((a, c) => a + c.close, 0) / 20;
+    const isSetup =
+      strategyId === 'SWING_BREAKOUT'
+        ? cur.close >= prev20High * 0.995
+        : cur.close > ma20 * 0.975 && cur.close <= ma20 * 1.03;
+    if (!isSetup) continue;
+
+    histFired++;
+    const ePx = cur.close;
+    const slPx = ePx * (1 - stopDistPct);
+    const tpPx = ePx * (1 + targetDistPct);
+    let ret = (dailyCandles[Math.min(dailyCandles.length - 1, i + 25)].close - ePx) / ePx;
+    for (let j = i + 1; j <= Math.min(dailyCandles.length - 1, i + 25); j++) {
+      const b = dailyCandles[j];
+      if (b.low <= slPx) {
+        ret = -stopDistPct;
+        histStops++;
+        break;
+      }
+      if (b.high >= tpPx) {
+        ret = targetDistPct;
+        histWins++;
+        break;
+      }
+    }
+    if (ret > 0 && ret < targetDistPct - 0.001) histWins++;
+    histRetSum += ret;
+  }
+
+  const dailySamples: EmpiricalBarSample[] = [];
+  for (let i = 1; i < dailyCandles.length; i++) {
+    const prevClose = dailyCandles[i - 1].close;
+    const b = dailyCandles[i];
+    if (prevClose <= 0) continue;
+    dailySamples.push({
+      retPct: (b.close - prevClose) / prevClose,
+      highUpPct: Math.max(0, (b.high - prevClose) / prevClose),
+      lowDownPct: Math.max(0, (prevClose - b.low) / prevClose),
+    });
+  }
+
+  const ITERATIONS = 1500;
+  const HORIZON_DAYS = 25;
+  const rng = mulberry32(fnv1aSeed(`${istDateStr}|SWING|${symbol}|${strategyId}`));
+  const meanDailyRet =
+    dailySamples.reduce((a, s) => a + s.retPct, 0) / Math.max(1, dailySamples.length);
+
+  let targetFirst = 0;
+  let stopFirst = 0;
+  let openAtEnd = 0;
+  let simRetSum = 0;
+
+  for (let iter = 0; iter < ITERATIONS; iter++) {
+    let price = 1.0;
+    let settled = false;
+    for (let d = 0; d < HORIZON_DAYS; d++) {
+      const s = dailySamples[Math.floor(rng() * dailySamples.length)];
+      const lowPx = price * (1 - s.lowDownPct);
+      const highPx = price * (1 + s.highUpPct);
+      if (lowPx <= 1 - stopDistPct) {
+        stopFirst++;
+        simRetSum -= stopDistPct;
+        settled = true;
+        break;
+      }
+      if (highPx >= 1 + targetDistPct) {
+        targetFirst++;
+        simRetSum += targetDistPct;
+        settled = true;
+        break;
+      }
+      // Neutralize severe trailing bear drift slightly while keeping volatility real
+      const driftAdj = s.retPct - Math.min(0, meanDailyRet * 0.5);
+      price = price * (1 + driftAdj);
+    }
+    if (!settled) {
+      openAtEnd++;
+      simRetSum += price - 1.0;
+    }
+  }
+
+  const expectedGrossPnlInr = round2((simRetSum / ITERATIONS) * entryPrice * qty);
+  const expectedNetPnlInr = round2(expectedGrossPnlInr - roundTripFeesInr);
+  const targetFirstPct = round2((targetFirst / ITERATIONS) * 100);
+  const stopFirstPct = round2((stopFirst / ITERATIONS) * 100);
+  const openAtClosePct = round2((openAtEnd / ITERATIONS) * 100);
+  const histMeanRet = histFired > 0 ? histRetSum / histFired : 0;
+
+  const allowed =
+    expectedNetPnlInr > 0 || (histFired >= 3 && histMeanRet * entryPrice * qty > roundTripFeesInr * 2);
+
+  const summary = `Swing TM 1500x (25d): Tgt ${targetFirstPct.toFixed(1)}% / Stop ${stopFirstPct.toFixed(1)}% | E[Net] ${expectedNetPnlInr >= 0 ? '+' : ''}₹${expectedNetPnlInr.toFixed(0)} | Hist ${histWins}/${histFired}`;
+  const reason = allowed
+    ? `${symbol} cleared 25-day Swing Time Machine (${summary}).`
+    : `Swing Time Machine blocked ${symbol}: negative E[Net]=₹${expectedNetPnlInr.toFixed(0)} (${summary}).`;
+
+  return {
+    checked: true,
+    allowed,
+    targetFirstPct,
+    stopFirstPct,
+    openAtClosePct,
+    expectedGrossPnlInr,
+    expectedNetPnlInr,
+    roundTripFeesInr,
+    histFired,
+    histWins,
+    histStops,
+    summary,
+    reason,
+  };
+}
+
 export function evaluateTimeMachineProfile(
   profile: TimeMachineProfile,
   input: TimeMachineInput
@@ -287,7 +459,6 @@ export function evaluateTimeMachineProfile(
   const rrRatio = targetDistPct / stopDistPct;
   const remainingBars = Math.max(1, Math.min(69, Math.floor((squareoffMins - istMinutesNow) / 5)));
 
-  // Part A: Historical setup replay on real past 5-min NSE sessions (~38-45 trading days)
   let histFired = 0;
   let histWins = 0;
   let histStops = 0;
@@ -317,7 +488,6 @@ export function evaluateTimeMachineProfile(
         }
       }
     } else if (sessOpen > 0) {
-      // Intraday pullback / oversold mean-reversion replay
       for (let idx = 3; idx < sess.bars.length; idx++) {
         const b = sess.bars[idx];
         if (b.minOfDay >= 570 && b.minOfDay <= 855 && b.c <= sessOpen * 0.995) {
@@ -362,8 +532,6 @@ export function evaluateTimeMachineProfile(
   const histExpectedNetInr = round2(histMeanRet * entryPrice * qty - roundTripFeesInr);
   const histWinRate = histFired > 0 ? histWins / histFired : 0;
 
-  // Part B: 2,000-iteration deterministic time-of-day bootstrap simulation to 15:00 IST
-  // De-mean raw 60-day macro drift and inject empirical conditional setup edge so bearish months don't poison intraday geometry tests
   const ITERATIONS = 2000;
   const bucketBar = Math.floor(istMinutesNow / 5);
   const rng = mulberry32(fnv1aSeed(`${istDateStr}|${symbol}|${strategyId}|${bucketBar}`));
@@ -399,7 +567,6 @@ export function evaluateTimeMachineProfile(
       const barLow = price * (1 - Math.max(0.0002, sample.lowDownPct - Math.min(0, macroMeanBarRet)));
       const barHigh = price * (1 + Math.max(0.0002, sample.highUpPct + Math.max(0, conditionalBarEdge)));
 
-      // Conservative ordering: if stop and target both touch inside same 5m bar, stop fills first
       if (barLow <= stopNorm) {
         stopFirstCount++;
         simReturnSum -= stopDistPct;
@@ -468,6 +635,14 @@ export function evaluateTimeMachineProfile(
 }
 
 export async function runTimeMachineGate(input: TimeMachineInput): Promise<TimeMachineResult> {
+  if (
+    input.strategyId === 'SWING_BREAKOUT' ||
+    input.strategyId === 'SWING_PULLBACK' ||
+    input.productType === 'CNC'
+  ) {
+    return evaluateMultiDaySwingGate(input);
+  }
+
   const bucketBar = Math.floor(input.istMinutesNow / 5);
   const verdictKey = `${input.symbol}|${input.strategyId}|${input.istDateStr}|${bucketBar}|${input.qty}`;
   const cachedVerdict = verdictCache.get(verdictKey);
@@ -496,7 +671,6 @@ export async function runTimeMachineGate(input: TimeMachineInput): Promise<TimeM
 
   const result = evaluateTimeMachineProfile(profile, input);
 
-  // Keep verdict cache bounded
   if (verdictCache.size > 60) {
     verdictCache.clear();
   }

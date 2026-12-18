@@ -148,10 +148,12 @@ export function StrategiesView({ state, onUpdateStrategy }: StrategiesViewProps)
         <div className="px-4 py-3.5 border-b border-slate-800 flex flex-wrap items-center justify-between gap-4">
           <div>
             <h2 className="text-sm font-semibold text-slate-100">
-              NIFTY 50 Universe &amp; Real-Time Signal Scanner
+              {state.guardrails.productType === 'CNC'
+                ? `NSE Swing & Screener Institutional Scanner (${state.tickers.length} Stocks)`
+                : `NIFTY & NSE Real-Time Signal Scanner (${state.tickers.length} Stocks)`}
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              ₹10,000 capital filter prioritizes liquid NSE stocks where Upstox round-trip fees stay well below expected ATR target profit.
+              Prioritizes liquid NSE largecaps &amp; midcaps affordable within live Upstox balance where expected swing move clears all delivery &amp; STT costs.
             </p>
           </div>
 
@@ -239,18 +241,26 @@ export function StrategiesView({ state, onUpdateStrategy }: StrategiesViewProps)
                       {t.rvol.toFixed(2)}x
                     </td>
                     <td className="py-2.5 px-4 text-right font-mono">
-                      {t.signal ? (
-                        <span
-                          className={
-                            t.signalSide === 'BUY'
-                              ? 'text-emerald-400 font-semibold'
-                              : 'text-rose-400 font-semibold'
-                          }
-                        >
-                          {t.signalSide} · {t.signal} ({t.signalConfidence}%)
-                        </span>
-                      ) : (
-                        <span className="text-slate-500">Neutral</span>
+                      <div>
+                        {t.signal ? (
+                          <span
+                            className={
+                              t.signalSide === 'BUY'
+                                ? 'text-emerald-400 font-semibold'
+                                : 'text-rose-400 font-semibold'
+                            }
+                          >
+                            {t.signalSide} · {t.signal} ({t.signalConfidence}%)
+                          </span>
+                        ) : (
+                          <span className="text-slate-500">Neutral</span>
+                        )}
+                      </div>
+                      {t.institutionalScore !== undefined && (
+                        <div className="text-[10px] text-sky-300 mt-0.5">
+                          Inst {t.institutionalScore.toFixed(1)}/10{' '}
+                          {t.institutionalVerdict ? `· ${t.institutionalVerdict}` : ''}
+                        </div>
                       )}
                     </td>
                   </tr>

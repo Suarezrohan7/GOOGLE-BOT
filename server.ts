@@ -3,6 +3,8 @@ import express from 'express';
 import path from 'node:path';
 import type { GuardrailsConfig, StrategyId } from './src/shared/types.ts';
 import { runUpstoxHistoricalBacktest } from './src/server/backtester.ts';
+import { runInstitutionalResearch } from './src/server/screenerResearch.ts';
+import { runSwingBacktest } from './src/server/swingBacktester.ts';
 import { TradingEngine } from './src/server/strategyEngine.ts';
 import {
   authorizeUpstoxWebsocket,
@@ -171,6 +173,49 @@ async function startServer(): Promise<void> {
     }
   });
 
+  app.post('/api/swing/backtest', async (req, res) => {
+    try {
+      const snap = engine.getSnapshot();
+      const days = Number(req.body?.days || 180);
+      const capitalInr = Number(req.body?.capitalInr || snap.currentEquityInr || 9500);
+      const symbols = Array.isArray(req.body?.symbols)
+        ? (req.body.symbols as string[])
+        : undefined;
+      const result = await runSwingBacktest({
+        days,
+        capitalInr,
+        symbols,
+        guardrails: snap.guardrails,
+        strategies: snap.strategies,
+      });
+      res.json(result);
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'CNC Swing + Screener backtest failed.';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  app.get('/api/swing/research/:symbol', async (req, res) => {
+    try {
+      const sym = String(req.params.symbol || '').trim().toUpperCase();
+      if (!sym) {
+        res.status(400).json({ error: 'Symbol is required.' });
+        return;
+      }
+      const dossier = await runInstitutionalResearch(sym);
+      if (!dossier) {
+        res.status(404).json({ error: `Could not fetch Screener/chart data for ${sym}.` });
+        return;
+      }
+      res.json(dossier);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Institutional research failed.',
+      });
+    }
+  });
+
   app.post('/api/market-data/tick', async (req, res) => {
     const { symbol, ltp, open, high, low, prevClose, vwap, rvol } = req.body || {};
     const result = await engine.ingestExternalTick({
@@ -259,16 +304,21 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    const wasPaused = engine.getSnapshot().status === 'PAUSED';
     engine.markTokenApprovedToday();
     await engine.syncUpstoxAccountAndQuotes();
-    engine.resumeAutonomous();
+    if (!wasPaused) {
+      engine.resumeAutonomous();
+    }
     const afterCallback = engine.getSnapshot();
     const balCallbackStr =
       afterCallback.upstoxLiveBalanceInr !== null
         ? `₹${afterCallback.upstoxLiveBalanceInr.toLocaleString('en-IN')}`
         : 'Synced';
     void sendTelegramAlert(
-      `UPSTOX CONNECTED (OAuth Login)\nLive Balance: ${balCallbackStr}\nStatus: ${afterCallback.status}`
+      `UPSTOX CONNECTED (OAuth Login)\nLive Balance: ${balCallbackStr}\nStatus: ${afterCallback.status}${
+        wasPaused ? ' (Paused — 0 trades until /resume)' : ''
+      }`
     );
     res.redirect('/');
   });
@@ -307,17 +357,22 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: 'Missing access_token in Upstox notifier payload.' });
       return;
     }
+    const wasPaused = engine.getSnapshot().status === 'PAUSED';
     saveUpstoxAccessToken(cleanToken);
     engine.markTokenApprovedToday();
     await engine.syncUpstoxAccountAndQuotes();
-    engine.resumeAutonomous();
+    if (!wasPaused) {
+      engine.resumeAutonomous();
+    }
     const afterWebhook = engine.getSnapshot();
     const balWebhookStr =
       afterWebhook.upstoxLiveBalanceInr !== null
         ? `₹${afterWebhook.upstoxLiveBalanceInr.toLocaleString('en-IN')}`
         : 'Synced';
     void sendTelegramAlert(
-      `UPSTOX WHATSAPP APPROVED!\nLive Balance: ${balWebhookStr}\nStatus: ${afterWebhook.status}`
+      `UPSTOX WHATSAPP APPROVED!\nLive Balance: ${balWebhookStr}\nStatus: ${afterWebhook.status}${
+        wasPaused ? ' (Paused — 0 trades until /resume)' : ''
+      }`
     );
     res.status(200).json({ ok: true, status: 'token_received' });
   });

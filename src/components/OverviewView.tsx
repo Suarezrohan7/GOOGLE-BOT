@@ -86,13 +86,19 @@ export function OverviewView({
     {
       label: '02. Signal Scanner',
       metric: `${activeSignalsCount} Active / ${state.tickers.length} NSE`,
-      sub: '5m ORB · Z-Score · Pairs',
+      sub:
+        state.guardrails.productType === 'CNC'
+          ? 'SWING · Screener · Daily'
+          : '5m ORB · Z-Score · Pairs',
       active: activeSignalsCount > 0,
     },
     {
       label: '03. Risk + Time Machine',
       metric: `${approvedAudits} Pass · ${blockedAudits} Cut`,
-      sub: `2000x Replay · ${state.guardrails.riskPerTradePct}% Risk`,
+      sub:
+        state.guardrails.productType === 'CNC'
+          ? `25D Replay · ${state.guardrails.riskPerTradePct}% Risk`
+          : `2000x Replay · ${state.guardrails.riskPerTradePct}% Risk`,
       active: state.status === 'RUNNING',
     },
     {
@@ -106,8 +112,12 @@ export function OverviewView({
       active: Boolean(state.aiSupervisor),
     },
     {
-      label: '05. Upstox HFT Router',
-      metric: state.upstoxConnected ? 'LIVE MONEY ARMED' : 'LOCKED (NO TOKEN)',
+      label: '05. Upstox Router',
+      metric: state.upstoxConnected
+        ? state.guardrails.productType === 'CNC' && !state.guardrails.ddpiEnabled
+          ? 'SEMI-AUTO CNC (ALERT SELL)'
+          : 'LIVE MONEY ARMED'
+        : 'LOCKED (NO TOKEN)',
       sub: `${state.positions.length}/${state.guardrails.maxOpenPositions} Concurrent Slots`,
       active: state.positions.length > 0,
     },
@@ -550,14 +560,19 @@ export function OverviewView({
               Live Upstox Positions ({state.positions.length}/{state.guardrails.maxOpenPositions})
             </h2>
             <span className="text-[11px] font-mono text-slate-400">
-              Auto-Squareoff {state.guardrails.autoSquareoffIst} IST
+              {state.guardrails.productType === 'CNC'
+                ? state.guardrails.ddpiEnabled
+                  ? 'CNC Multi-Day Swing · Auto-Exit'
+                  : 'CNC Swing · Priority-5 Exit Alerts'
+                : `Auto-Squareoff ${state.guardrails.autoSquareoffIst} IST`}
             </span>
           </div>
 
           {state.positions.length === 0 ? (
             <div className="flex-1 flex items-center justify-center p-6 text-xs text-slate-400 text-center">
-              No active live Upstox positions open. The daemon auto-enters when NSE is open and a
-              Long-Only BUY (Equity, CE, or PE) clears all 11 survival &amp; fee-drag gates.
+              {state.guardrails.productType === 'CNC'
+                ? 'No active CNC swing holdings open. The daemon auto-buys when Screener.in fundamentals, Stage-2 daily charts, Demat duplicate guard, and 25-day Time Machine clear.'
+                : 'No active live Upstox positions open. The daemon auto-enters when NSE is open and a Long-Only BUY (Equity, CE, or PE) clears all survival & fee-drag gates.'}
             </div>
           ) : (
             <div className="overflow-x-auto flex-1">
@@ -576,9 +591,18 @@ export function OverviewView({
                   {state.positions.map((pos) => (
                     <tr key={pos.id} className="hover:bg-slate-800/30">
                       <td className="py-2.5 px-3 font-semibold text-slate-100">
-                        {pos.symbol}
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span>{pos.symbol}</span>
+                          {pos.pendingManualSell && (
+                            <span className="px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-500/50 text-rose-300 font-mono text-[10px]">
+                              SELL NOW IN UPSTOX APP ({pos.manualSellReason || 'EXIT HIT'})
+                            </span>
+                          )}
+                        </div>
                         <div className="text-[10px] font-mono font-normal text-slate-400">
                           {pos.strategyId}
+                          {pos.institutionalScore !== undefined &&
+                            ` · Inst ${pos.institutionalScore.toFixed(1)}/10`}
                         </div>
                       </td>
                       <td

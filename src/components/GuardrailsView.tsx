@@ -251,6 +251,25 @@ export function GuardrailsView({
             <label className="flex items-center justify-between gap-3 p-3 rounded border border-slate-800 bg-[#090E17] cursor-pointer">
               <div>
                 <div className="font-medium text-slate-200">
+                  Upstox DDPI / POA Auto-Sell Enabled (Leave OFF for CDSL TPIN Alert-to-Sell)
+                </div>
+                <div className="text-[11px] text-slate-400 mt-0.5">
+                  When OFF (Semi-Auto CNC), the bot auto-buys CNC swings and sends urgent Priority-5
+                  phone alerts whenever a stop-loss, trailing stop, or target hits so you can sell
+                  manually with your CDSL TPIN.
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={form.ddpiEnabled === true}
+                onChange={(e) => setForm({ ...form, ddpiEnabled: e.target.checked })}
+                className="w-4 h-4 accent-emerald-400 shrink-0"
+              />
+            </label>
+
+            <label className="flex items-center justify-between gap-3 p-3 rounded border border-slate-800 bg-[#090E17] cursor-pointer">
+              <div>
+                <div className="font-medium text-slate-200">
                   Allow Index Option Buying (BUY CE / BUY PE on NIFTY 50)
                 </div>
                 <div className="text-[11px] text-slate-400 mt-0.5">
@@ -268,8 +287,9 @@ export function GuardrailsView({
 
             <div className="flex flex-wrap items-center justify-between gap-4">
               <span className="text-slate-400">
-                Live money mode active (1.0x cash only, zero margin): weekend, NSE holiday, and
-                post-{state.guardrails.autoSquareoffIst} IST orders are strictly locked.
+                {form.productType === 'CNC'
+                  ? 'Live CNC Delivery mode active (1.0x cash only, Long-Only, zero short selling): holdings carry multi-day without 15:00 intraday squareoff.'
+                  : `Live money mode active (1.0x cash only, zero margin): weekend, NSE holiday, and post-${state.guardrails.autoSquareoffIst} IST orders are strictly locked.`}
               </span>
 
               <button

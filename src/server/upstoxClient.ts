@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { NIFTY_50_UNIVERSE } from './niftyUniverse.ts';
+import { SWING_UNIVERSE } from './swingUniverse.ts';
 
 /**
  * Upstox API v2 / v3 Official NSE_EQ ISIN Instrument Registry & REST / WebSocket Client
@@ -166,7 +166,7 @@ export async function requestUpstoxAccessTokenViaNotifier(): Promise<{
 }
 
 export const UPSTOX_NSE_ISIN_MAP: Record<string, string> = {
-  ...Object.fromEntries(NIFTY_50_UNIVERSE.map((item) => [item.symbol, item.instrumentKey])),
+  ...Object.fromEntries(SWING_UNIVERSE.map((item) => [item.symbol, item.instrumentKey])),
   TATAMOTORS: 'NSE_EQ|INE155A01022',
   HEROMOTOCO: 'NSE_EQ|INE158A01026',
   INDUSINDBK: 'NSE_EQ|INE095A01012',
@@ -580,6 +580,96 @@ export async function fetchUpstoxPositions(): Promise<{
       ok: false,
       positions: [],
       error: err instanceof Error ? err.message : 'Upstox positions fetch failed.',
+    };
+  }
+}
+
+export interface UpstoxDematHolding {
+  symbol: string;
+  isin: string;
+  instrumentToken: string;
+  quantity: number;
+  t1Quantity: number;
+  totalQty: number;
+  averagePrice: number;
+  lastPrice: number;
+  pnl: number;
+}
+
+export async function fetchUpstoxHoldings(): Promise<{
+  ok: boolean;
+  holdings: UpstoxDematHolding[];
+  error?: string;
+}> {
+  const token = getUpstoxAccessToken();
+  if (!token) {
+    return {
+      ok: false,
+      holdings: [],
+      error: 'UPSTOX_ACCESS_TOKEN not configured in server environment.',
+    };
+  }
+
+  try {
+    const resp = await fetch('https://api.upstox.com/v2/portfolio/long-term-holdings', {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(7000),
+    });
+    const json = (await resp.json()) as {
+      status?: string;
+      data?: Array<{
+        trading_symbol?: string;
+        tradingsymbol?: string;
+        isin?: string;
+        instrument_token?: string;
+        quantity?: number;
+        t1_quantity?: number;
+        average_price?: number;
+        last_price?: number;
+        pnl?: number;
+      }>;
+      errors?: Array<{ message?: string }>;
+    };
+
+    if (!resp.ok || json.status === 'error') {
+      return {
+        ok: false,
+        holdings: [],
+        error: json.errors?.[0]?.message || `Upstox holdings HTTP ${resp.status}`,
+      };
+    }
+
+    const holdings: UpstoxDematHolding[] = (json.data ?? [])
+      .map((h) => {
+        const sym = String(h.trading_symbol || h.tradingsymbol || '')
+          .replace(/-EQ$/i, '')
+          .toUpperCase();
+        const qty = Number(h.quantity ?? 0);
+        const t1Qty = Number(h.t1_quantity ?? 0);
+        return {
+          symbol: sym,
+          isin: String(h.isin || ''),
+          instrumentToken: String(h.instrument_token || (h.isin ? `NSE_EQ|${h.isin}` : '')),
+          quantity: qty,
+          t1Quantity: t1Qty,
+          totalQty: qty + t1Qty,
+          averagePrice: Number(h.average_price ?? 0),
+          lastPrice: Number(h.last_price ?? 0),
+          pnl: Number(h.pnl ?? 0),
+        };
+      })
+      .filter((h) => h.symbol.length > 0 && h.totalQty > 0);
+
+    return { ok: true, holdings };
+  } catch (err) {
+    return {
+      ok: false,
+      holdings: [],
+      error: err instanceof Error ? err.message : 'Upstox holdings fetch failed.',
     };
   }
 }

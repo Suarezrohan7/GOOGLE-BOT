@@ -10,7 +10,12 @@ export type EngineStatus =
   | 'SQUAREOFF_WINDOW'
   | 'PAUSED';
 
-export type StrategyId = 'ORB_VWAP' | 'MEAN_REVERSION' | 'PAIRS_SPREAD';
+export type StrategyId =
+  | 'ORB_VWAP'
+  | 'MEAN_REVERSION'
+  | 'PAIRS_SPREAD'
+  | 'SWING_BREAKOUT'
+  | 'SWING_PULLBACK';
 
 export type MarketRegime = 'TRENDING_UP' | 'RANGE_BOUND' | 'HIGH_VOLATILITY' | 'DEFENSIVE';
 
@@ -49,6 +54,7 @@ export interface GuardrailsConfig {
   slippageBps: number;
   productType: ProductType;
   allowIndexOptions?: boolean;
+  ddpiEnabled?: boolean;
 }
 
 export interface StrategyConfig {
@@ -97,6 +103,9 @@ export interface MarketTickerSnapshot {
   ema21: number;
   orHigh?: number;
   orLow?: number;
+  institutionalScore?: number;
+  institutionalVerdict?: 'BUY' | 'HOLD' | 'AVOID';
+  institutionalSummary?: string;
   signal: StrategyId | null;
   signalSide: OrderSide | null;
   signalConfidence: number;
@@ -123,6 +132,12 @@ export interface Position {
   unrealizedPnlInr: number;
   riskAmountInr: number;
   openedAt: string;
+  pendingManualSell?: boolean;
+  manualSellReason?: string;
+  lastSellAlertAtMs?: number;
+  highestPriceSeen?: number;
+  institutionalScore?: number;
+  institutionalSummary?: string;
 }
 
 export interface TradeRecord {
@@ -312,4 +327,36 @@ export interface BacktestResult {
     winRatePct: number;
     netPnlInr: number;
   }>;
+}
+
+export interface SwingPickPreview {
+  symbol: string;
+  sector: string;
+  ltp: number;
+  convictionScore: number;
+  verdict: 'BUY' | 'HOLD' | 'AVOID';
+  phase: string;
+  swingSetup: 'SWING_BREAKOUT' | 'SWING_PULLBACK' | null;
+  stopLossInr: number;
+  targetInr: number;
+  summaryLine: string;
+}
+
+export interface SwingSampleTrade {
+  symbol: string;
+  strategyId: StrategyId;
+  entryDate: string;
+  exitDate: string;
+  qty: number;
+  entryPrice: number;
+  exitPrice: number;
+  netPnlInr: number;
+  returnPct: number;
+  exitReason: string;
+  convictionScore: number;
+}
+
+export interface SwingBacktestResult extends BacktestResult {
+  topCurrentPicks: SwingPickPreview[];
+  sampleTrades: SwingSampleTrade[];
 }

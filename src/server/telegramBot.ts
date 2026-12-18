@@ -23,13 +23,16 @@ export function isTelegramConfigured(): boolean {
 
 function inferNtfyMeta(message: string): { title: string; priority: string; tags: string } {
   const upper = message.toUpperCase();
+  if (upper.includes('SELL NOW') || upper.includes('MANUAL SELL') || upper.includes('UPSTOX APP')) {
+    return { title: 'Artha Quant SELL NOW', priority: '5', tags: 'rotating_light,money_with_wings' };
+  }
   if (upper.includes('KILL-SWITCH') || upper.includes('DEADMAN') || upper.includes('HALT')) {
     return { title: 'Artha Quant CRITICAL', priority: '5', tags: 'rotating_light' };
   }
   if (upper.includes('EXPIRED') || upper.includes('APPROVAL') || upper.includes('REQUIRED')) {
     return { title: 'Artha Quant Login', priority: '4', tags: 'key' };
   }
-  if (upper.includes('BUY EXECUTED') || upper.includes('PROFIT') || upper.includes('TARGET')) {
+  if (upper.includes('BUY EXECUTED') || upper.includes('BUY FILLED') || upper.includes('AUTO-BUY') || upper.includes('PROFIT') || upper.includes('TARGET')) {
     return { title: 'Artha Quant Trade', priority: '4', tags: 'chart_with_upwards_trend' };
   }
   if (upper.includes('SELL EXECUTED') || upper.includes('SQUAREOFF') || upper.includes('STOP')) {

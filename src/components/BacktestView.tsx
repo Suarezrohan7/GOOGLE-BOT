@@ -1,21 +1,43 @@
 import { useState } from 'react';
-import { FlaskConical } from 'lucide-react';
-import type { BacktestResult } from '../shared/types';
+import { FlaskConical, TrendingUp } from 'lucide-react';
+import type { BacktestResult, SwingBacktestResult } from '../shared/types';
 import { formatInr, formatSignedInr, formatSignedPct } from '../utils/format';
 import { EquityCurveChart } from './EquityCurveChart';
 
 interface BacktestViewProps {
   onRunBacktest: (days: number) => Promise<{ ok: boolean; result?: BacktestResult; error?: string }>;
+  onRunSwingBacktest: (
+    days: number
+  ) => Promise<{ ok: boolean; result?: SwingBacktestResult; error?: string }>;
 }
 
-export function BacktestView({ onRunBacktest }: BacktestViewProps) {
-  const [days, setDays] = useState(60);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<BacktestResult | null>(null);
+function isSwingResult(r: BacktestResult | SwingBacktestResult | null): r is SwingBacktestResult {
+  return Boolean(r && 'topCurrentPicks' in r && Array.isArray(r.topCurrentPicks));
+}
 
-  const handleRun = async () => {
-    setLoading(true);
+export function BacktestView({ onRunBacktest, onRunSwingBacktest }: BacktestViewProps) {
+  const [days, setDays] = useState(180);
+  const [loadingMode, setLoadingMode] = useState<'swing' | 'intraday' | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [result, setResult] = useState<BacktestResult | SwingBacktestResult | null>(null);
+
+  const handleRunSwing = async () => {
+    setLoadingMode('swing');
+    setError(null);
+    try {
+      const res = await onRunSwingBacktest(days);
+      if (!res.ok || !res.result) {
+        setError(res.error || 'Swing + Screener historical backtest failed.');
+      } else {
+        setResult(res.result);
+      }
+    } finally {
+      setLoadingMode(null);
+    }
+  };
+
+  const handleRunIntraday = async () => {
+    setLoadingMode('intraday');
     setError(null);
     try {
       const res = await onRunBacktest(days);
@@ -25,7 +47,7 @@ export function BacktestView({ onRunBacktest }: BacktestViewProps) {
         setResult(res.result);
       }
     } finally {
-      setLoading(false);
+      setLoadingMode(null);
     }
   };
 
@@ -35,32 +57,43 @@ export function BacktestView({ onRunBacktest }: BacktestViewProps) {
         <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-800">
           <div>
             <h2 className="text-sm font-semibold text-slate-100">
-              Upstox V3 Historical NSE Candle Stress-Test
+              Historical NSE &amp; Screener.in Swing Stress-Test
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Fetches real NSE daily candles directly from Upstox V3 API and replays your ₹10,000
-              survival guardrails &amp; statutory fees. Zero simulated prices.
+              Replays real 1-year NSE daily candles + live Screener.in institutional dossiers with
+              statutory CNC delivery STT &amp; fees. Zero simulated prices.
             </p>
           </div>
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
             <select
               value={days}
               onChange={(e) => setDays(Number(e.target.value))}
               className="px-3 py-2 text-xs border border-slate-700 rounded font-mono bg-[#070B12] text-slate-100"
             >
-              <option value={30}>Last 30 Days</option>
               <option value={60}>Last 60 Days</option>
-              <option value={90}>Last 90 Days</option>
+              <option value={120}>Last 120 Days</option>
               <option value={180}>Last 180 Days</option>
+              <option value={250}>Full 1 Year (250D)</option>
             </select>
             <button
               type="button"
-              onClick={handleRun}
-              disabled={loading}
+              onClick={handleRunSwing}
+              disabled={loadingMode !== null}
               className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-slate-950 bg-emerald-400 hover:bg-emerald-300 disabled:opacity-50 rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
+              <TrendingUp className="w-3.5 h-3.5" />
+              {loadingMode === 'swing'
+                ? 'Running Screener + Candles...'
+                : 'Run 1-Year Swing + Screener Backtest'}
+            </button>
+            <button
+              type="button"
+              onClick={handleRunIntraday}
+              disabled={loadingMode !== null}
+              className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
               <FlaskConical className="w-3.5 h-3.5" />
-              {loading ? 'Fetching Candles...' : 'Run Real-Data Backtest'}
+              {loadingMode === 'intraday' ? 'Fetching...' : 'Upstox Intraday Replay'}
             </button>
           </div>
         </div>
@@ -188,11 +221,141 @@ export function BacktestView({ onRunBacktest }: BacktestViewProps) {
               </table>
             </div>
           </div>
+
+          {isSwingResult(result) && (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+              <div className="lg:col-span-6 bg-[#0C121D] border border-slate-800 rounded overflow-hidden">
+                <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
+                  <h3 className="text-sm font-semibold text-slate-100">
+                    Top Current Institutional Swing Picks ({result.topCurrentPicks.length})
+                  </h3>
+                  <span className="text-[11px] font-mono text-slate-400">
+                    Affordable ≤ Capital
+                  </span>
+                </div>
+                {result.topCurrentPicks.length === 0 ? (
+                  <div className="p-6 text-center text-xs text-slate-400">
+                    No current Stage-2 BUY setups passed the conviction threshold today.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto max-h-[340px] overflow-y-auto">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead className="sticky top-0 bg-[#090E17]">
+                        <tr className="border-b border-slate-800 text-slate-400">
+                          <th className="py-2 px-3">Stock</th>
+                          <th className="py-2 px-2 text-right">LTP</th>
+                          <th className="py-2 px-2 text-right">Inst</th>
+                          <th className="py-2 px-2 text-right">SL / Target</th>
+                          <th className="py-2 px-3">Phase</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/70">
+                        {result.topCurrentPicks.map((p) => (
+                          <tr key={p.symbol} className="hover:bg-slate-800/30">
+                            <td className="py-2.5 px-3">
+                              <div className="font-semibold text-slate-100">
+                                {p.symbol}{' '}
+                                <span className="text-[10px] font-mono text-emerald-400">
+                                  {p.verdict}
+                                </span>
+                              </div>
+                              <div className="text-[10px] text-slate-400 truncate max-w-[210px]">
+                                {p.summaryLine}
+                              </div>
+                            </td>
+                            <td className="py-2.5 px-2 text-right font-mono tabular-nums text-slate-200">
+                              {formatInr(p.ltp)}
+                            </td>
+                            <td className="py-2.5 px-2 text-right font-mono font-semibold text-sky-300">
+                              {p.convictionScore.toFixed(1)}
+                            </td>
+                            <td className="py-2.5 px-2 text-right font-mono tabular-nums text-[11px]">
+                              <span className="text-rose-400">{p.stopLossInr.toFixed(0)}</span>
+                              <span className="text-slate-600"> / </span>
+                              <span className="text-emerald-400">{p.targetInr.toFixed(0)}</span>
+                            </td>
+                            <td className="py-2.5 px-3 font-mono text-[10px] text-slate-300">
+                              {p.swingSetup || p.phase}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
+              <div className="lg:col-span-6 bg-[#0C121D] border border-slate-800 rounded overflow-hidden">
+                <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
+                  <h3 className="text-sm font-semibold text-slate-100">
+                    Recent Simulated Swing Trades ({result.sampleTrades.length})
+                  </h3>
+                  <span className="text-[11px] font-mono text-slate-400">Net of Delivery STT</span>
+                </div>
+                {result.sampleTrades.length === 0 ? (
+                  <div className="p-6 text-center text-xs text-slate-400">
+                    No completed swing trades recorded in this window.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto max-h-[340px] overflow-y-auto">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead className="sticky top-0 bg-[#090E17]">
+                        <tr className="border-b border-slate-800 text-slate-400">
+                          <th className="py-2 px-3">Stock</th>
+                          <th className="py-2 px-2">Dates</th>
+                          <th className="py-2 px-2 text-right">Ret %</th>
+                          <th className="py-2 px-2 text-right">Net PnL</th>
+                          <th className="py-2 px-3 text-right">Exit</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/70">
+                        {result.sampleTrades.map((tr, i) => (
+                          <tr key={`${tr.symbol}-${tr.entryDate}-${i}`} className="hover:bg-slate-800/30">
+                            <td className="py-2 px-3 font-semibold text-slate-100">
+                              {tr.symbol}
+                              <div className="text-[10px] font-mono font-normal text-slate-400">
+                                {tr.qty} @ {tr.entryPrice.toFixed(1)} → {tr.exitPrice.toFixed(1)}
+                              </div>
+                            </td>
+                            <td className="py-2 px-2 font-mono text-[10px] text-slate-400">
+                              <div>{tr.entryDate}</div>
+                              <div>{tr.exitDate}</div>
+                            </td>
+                            <td
+                              className={`py-2 px-2 text-right font-mono tabular-nums ${
+                                tr.returnPct >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                              }`}
+                            >
+                              {formatSignedPct(tr.returnPct)}
+                            </td>
+                            <td
+                              className={`py-2 px-2 text-right font-mono font-semibold tabular-nums ${
+                                tr.netPnlInr >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                              }`}
+                            >
+                              {formatSignedInr(tr.netPnlInr)}
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono text-[10px] text-slate-300">
+                              {tr.exitReason}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       ) : (
         <div className="bg-[#0C121D] border border-slate-800 rounded p-10 text-center text-xs text-slate-400">
-          Click <span className="text-emerald-400 font-medium">Run Real-Data Backtest</span> to
-          replay your ₹10,000 guardrails against real NSE historical candles from Upstox V3 API.
+          Click{' '}
+          <span className="text-emerald-400 font-medium">
+            Run 1-Year Swing + Screener Backtest
+          </span>{' '}
+          to verify your Screener.in institutional filter and CNC delivery rules against 1 year of
+          real NSE historical candles.
         </div>
       )}
     </div>

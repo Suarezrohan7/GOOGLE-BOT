@@ -49,14 +49,20 @@ function runBuiltInQuantSupervisor(
     throttle = 0.75;
   }
 
+  const isSwingCnc = snapshot.guardrails.productType === 'CNC';
   const activeTickers = snapshot.tickers.filter((t) => t.signal !== null && t.signalSide === 'BUY');
   const approvedSymbols: string[] = [];
   const vetoedSymbols: string[] = [];
 
   for (const t of activeTickers) {
     const symNews = news?.symbolBias?.[t.symbol];
-    const minRvol = t.signal === 'ORB_VWAP' ? 0.85 : 0.35;
-    if (t.rsi14 > 75 || t.rvol < minRvol || (symNews && symNews.score <= -2)) {
+    const minRvol =
+      t.signal === 'ORB_VWAP' ? 0.85 : t.signal === 'SWING_BREAKOUT' ? 0.8 : 0.35;
+    const instVeto =
+      isSwingCnc &&
+      (t.institutionalVerdict === 'AVOID' ||
+        (typeof t.institutionalScore === 'number' && t.institutionalScore < 6.4));
+    if (t.rsi14 > 76 || t.rvol < minRvol || (symNews && symNews.score <= -2) || instVeto) {
       vetoedSymbols.push(t.symbol);
     } else {
       approvedSymbols.push(t.symbol);
@@ -74,22 +80,26 @@ function runBuiltInQuantSupervisor(
       ? `News: ${news.macroSentiment} (${news.headlines.length} ET/Livemint headlines)`
       : 'News: awaiting RSS sync';
 
+  const modeNote = isSwingCnc
+    ? `CNC Semi-Auto Swing active (DDPI ${snapshot.guardrails.ddpiEnabled ? 'ON' : 'OFF -> Priority-5 Sell Alerts'}): Screener >=6.8/10 + Daily Stage-2 + No Demat Duplicates. ${newsSummary}.`
+    : `Long-Only BUY Gate active: deploy conviction cash into high-RVOL Equity / NIFTY CE-PE when net expectancy beats fees. ${newsSummary}.`;
+
   return {
     timestamp: new Date().toISOString(),
-    model: 'artha-quant-deterministic-v2',
+    model: 'artha-quant-institutional-v3',
     regimeAssessment: regime,
     recommendedThrottle: throttle,
     convictionScore: conviction,
     approvedSymbols,
     vetoedSymbols,
     recommendedActions: [
-      `PERMANENT CAPITAL SURVIVAL RULE: Live Equity ₹${snapshot.currentEquityInr.toFixed(0)}, Survival Floor ₹${snapshot.survivalFloorInr.toFixed(0)}. If depleted to floor (DEADMAN_LOCK), the bot stops permanently with zero restart.`,
+      `CAPITAL SURVIVAL MANDATE: Live Equity ₹${snapshot.currentEquityInr.toFixed(0)}, Survival Floor ₹${snapshot.survivalFloorInr.toFixed(0)}.`,
       regime === 'STAND_DOWN'
         ? 'Volatility / drawdown throttle active at 0.25x to protect remaining capital.'
-        : `Long-Only BUY Gate active (1 max slot): deploy full conviction cash into high-RVOL Equity / NIFTY CE-PE only when net expectancy beats fees. ${newsSummary}.`,
+        : modeNote,
     ],
-    deskSummary: `Survival Mandate Active (built-in engine): Live Capital ₹${snapshot.currentEquityInr.toFixed(0)}, VIX ${vix.toFixed(1)}, ${newsSummary}, ${approvedSymbols.length} BUY candidate(s) cleared.`,
-    taxDragAssessment: `Total Upstox charges paid ₹${snapshot.totalChargesPaidInr.toFixed(2)}; 1.1x round-trip fee gate active.`,
+    deskSummary: `Institutional Swing & Survival Desk: Live Equity ₹${snapshot.currentEquityInr.toFixed(0)}, VIX ${vix.toFixed(1)}, ${newsSummary}, ${approvedSymbols.length} BUY candidate(s) cleared.`,
+    taxDragAssessment: `Total Upstox charges paid ₹${snapshot.totalChargesPaidInr.toFixed(2)}; ${isSwingCnc ? 'CNC delivery cost ~0.22% round-trip guarded' : '1.1x round-trip fee gate active'}.`,
     autoApplyEnabled,
   };
 }

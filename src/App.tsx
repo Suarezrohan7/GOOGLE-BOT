@@ -18,6 +18,7 @@ import type {
   GuardrailsConfig,
   StrategyConfig,
   StrategyId,
+  SwingBacktestResult,
 } from './shared/types';
 import { AuditArchitectureView } from './components/AuditArchitectureView';
 import { BacktestView } from './components/BacktestView';
@@ -188,6 +189,21 @@ export default function App() {
       return { ok: false, error: json?.error || 'Backtest failed.' };
     }
     return { ok: true, result: json as BacktestResult };
+  };
+
+  const handleRunSwingBacktest = async (
+    days: number
+  ): Promise<{ ok: boolean; result?: SwingBacktestResult; error?: string }> => {
+    const resp = await fetch('/api/swing/backtest', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ days: Math.max(120, days) }),
+    });
+    const json = await resp.json();
+    if (!resp.ok) {
+      return { ok: false, error: json?.error || 'Swing + Screener backtest failed.' };
+    }
+    return { ok: true, result: json as SwingBacktestResult };
   };
 
   const statusTone = (status: BotStateSnapshot['status']) => {
@@ -436,7 +452,10 @@ export default function App() {
                 />
               )}
               {activeTab === 'backtest' && (
-                <BacktestView onRunBacktest={handleRunBacktest} />
+                <BacktestView
+                  onRunBacktest={handleRunBacktest}
+                  onRunSwingBacktest={handleRunSwingBacktest}
+                />
               )}
               {activeTab === 'audit' && <AuditArchitectureView state={state} />}
             </>
