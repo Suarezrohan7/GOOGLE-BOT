@@ -189,6 +189,8 @@ export class TradingEngine {
   private lastAiAuditKey = '';
   private lastAiAuditAtMs = 0;
   private lastNotifierPromptMs = 0;
+  private consecutiveZeroFundsReadings = 0;
+  private lastDeadmanNoticeIstDate: string | null = null;
   private staticIp: StaticIpInfo = {
     serverOutboundIp: null,
     checkedAt: null,
@@ -382,6 +384,27 @@ export class TradingEngine {
                 equityInr: 0,
                 survivalFloorInr: 0,
               }));
+            }
+            if (
+              parsed.status === 'DEADMAN_LOCK' &&
+              typeof parsed.statusReason === 'string' &&
+              parsed.statusReason.includes('Equity ₹0 <=') &&
+              Array.isArray(parsed.positions) &&
+              parsed.positions.length === 0
+            ) {
+              const recoveredCap = Math.max(
+                0,
+                round2((parsed.peakEquityInr || 0) + (parsed.realizedPnlInr || 0))
+              );
+              parsed.upstoxLiveBalanceInr = null;
+              parsed.guardrails.allocatedCapitalInr = recoveredCap;
+              parsed.initialCapitalInr = round2(recoveredCap - (parsed.realizedPnlInr || 0));
+              parsed.status = getUpstoxAccessToken()
+                ? 'AWAITING_MARKET_OPEN'
+                : 'AWAITING_UPSTOX_TOKEN';
+              parsed.statusReason =
+                'Recovered from EOD ₹0 margin glitch; syncing live Upstox balance & WhatsApp approval.';
+              parsed.tokenPromptSlotsSent = [];
             }
           }
           return parsed;
@@ -779,16 +802,32 @@ export class TradingEngine {
       const liveAvail = round2(funds.availableMarginInr);
       const liveUsed = round2(funds.usedMarginInr ?? 0);
       const liveTotal = round2(liveAvail + liveUsed);
-      syncedFundsAvail = liveAvail;
-      syncedFundsTotal = liveTotal;
-      this.state.upstoxLiveBalanceInr = liveAvail;
-      this.state.upstoxAccountError = null;
-      this.state.upstoxLastSyncAt = new Date().toISOString();
+      const clock = this.getIstClock();
+      const isEodRmsWindow = clock.totalMins >= 15 * 60 + 5 || clock.totalMins < 5 * 60 + 30;
+      const suspectZeroDrop = liveTotal <= 0 && prevAvail !== null && prevAvail > 100;
 
-      if (prevAvail === null || Math.abs(liveAvail - prevAvail) >= 1) {
-        void sendTelegramAlert(
-          `Upstox Live Balance Synced: Available ₹${liveAvail.toLocaleString('en-IN')} | Day Start ₹${liveTotal.toLocaleString('en-IN')}`
-        );
+      if (suspectZeroDrop) {
+        this.consecutiveZeroFundsReadings += 1;
+      } else {
+        this.consecutiveZeroFundsReadings = 0;
+      }
+
+      if (suspectZeroDrop && (isEodRmsWindow || this.consecutiveZeroFundsReadings < 5)) {
+        // Ignore transient/EOD Upstox RMS zero-margin sweeps so capital/equity is never falsified to ₹0
+        this.state.upstoxAccountError = null;
+        this.state.upstoxLastSyncAt = new Date().toISOString();
+      } else {
+        syncedFundsAvail = liveAvail;
+        syncedFundsTotal = liveTotal;
+        this.state.upstoxLiveBalanceInr = liveAvail;
+        this.state.upstoxAccountError = null;
+        this.state.upstoxLastSyncAt = new Date().toISOString();
+
+        if (prevAvail === null || Math.abs(liveAvail - prevAvail) >= 1) {
+          void sendTelegramAlert(
+            `Upstox Live Balance Synced: Available ₹${liveAvail.toLocaleString('en-IN')} | Day Start ₹${liveTotal.toLocaleString('en-IN')}`
+          );
+        }
       }
     } else if (!funds.ok) {
       const errMsg = funds.error || 'Upstox funds check failed.';
@@ -1039,16 +1078,17 @@ export class TradingEngine {
         }
       }
 
-      // Only rebase initialCapitalInr from free cash when BOTH bot state and live Upstox have zero open positions
+      // Only rebase initialCapitalInr from fresh non-zero Upstox funds when BOTH bot state and live Upstox have zero open positions
       if (
         this.state.positions.length === 0 &&
         livePosRes.positions.length === 0 &&
-        this.state.upstoxLiveBalanceInr !== null
+        syncedFundsAvail !== null
       ) {
-        const liveAvail = syncedFundsAvail ?? this.state.upstoxLiveBalanceInr;
+        const liveAvail = syncedFundsAvail;
         const liveTotal = syncedFundsTotal ?? liveAvail;
+        const effectiveCapital = liveTotal > 0 ? liveTotal : liveAvail;
         this.state.guardrails.allocatedCapitalInr = liveAvail;
-        this.state.initialCapitalInr = round2(liveAvail - this.state.realizedPnlInr);
+        this.state.initialCapitalInr = round2(effectiveCapital - this.state.realizedPnlInr);
         if (this.state.trades.length === 0 || liveTotal > this.state.peakEquityInr) {
           this.state.peakEquityInr = Math.max(this.state.peakEquityInr, liveAvail, liveTotal);
         }
@@ -1862,9 +1902,25 @@ export class TradingEngine {
 
     const hasSyncedCapital =
       this.state.upstoxLiveBalanceInr !== null || this.state.initialCapitalInr > 0;
+    const confirmedZeroBalance =
+      this.state.positions.length === 0 &&
+      eq.currentEquity <= 0 &&
+      this.state.upstoxLiveBalanceInr === 0;
+    if (confirmedZeroBalance) {
+      if (this.state.status !== 'PAUSED') {
+        this.state.status = 'PAUSED';
+        this.state.statusReason =
+          'Upstox Available Margin is ₹0 (no open positions). Add funds & send /resume to trade.';
+        void sendTelegramAlert(
+          'ARTHA QUANT PAUSED: Upstox Available Margin reads ₹0. Add funds & send /resume when ready.'
+        );
+      }
+      return false;
+    }
     if (
       hasSyncedCapital &&
-      (eq.currentEquity <= 0 || (eq.survivalFloor > 0 && eq.currentEquity <= eq.survivalFloor))
+      ((this.state.positions.length > 0 && eq.currentEquity <= 0) ||
+        (eq.currentEquity > 0 && eq.survivalFloor > 0 && eq.currentEquity <= eq.survivalFloor))
     ) {
       await this.flattenAllPositions('KILL_SWITCH');
       this.state.status = 'DEADMAN_LOCK';
@@ -2448,8 +2504,21 @@ export class TradingEngine {
         void refreshMarketNewsDigest();
       }
 
+      if (this.state.status === 'DEADMAN_LOCK') {
+        const clock = this.getIstClock();
+        if (
+          clock.totalMins >= 8 * 60 + 45 &&
+          clock.totalMins <= 15 * 60 + 30 &&
+          this.lastDeadmanNoticeIstDate !== clock.istDateStr
+        ) {
+          this.lastDeadmanNoticeIstDate = clock.istDateStr;
+          void sendTelegramAlert(
+            `BOT LOCKED (DEADMAN_LOCK): ${this.state.statusReason}. No trades or prompts will execute until unlocked.`
+          );
+        }
+        return;
+      }
       if (
-        this.state.status === 'DEADMAN_LOCK' ||
         this.state.status === 'HALTED_DAILY_LOSS' ||
         (this.state.status === 'PAUSED' && this.state.positions.length === 0)
       ) {
