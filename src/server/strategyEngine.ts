@@ -243,6 +243,7 @@ export class TradingEngine {
     notes:
       'SEBI algo regulations require whitelisting your AWS static IP in your Upstox Developer Console.',
   };
+  private justAutoLaunchedFromPreLaunch = false;
 
   constructor() {
     this.state = this.loadOrCreateState();
@@ -428,6 +429,19 @@ export class TradingEngine {
               'Recovered from EOD ₹0 margin glitch; syncing live Upstox balance & WhatsApp approval.';
             parsed.tokenPromptSlotsSent = [];
           }
+          if (
+            parsed.status === 'PAUSED' &&
+            typeof parsed.statusReason === 'string' &&
+            parsed.statusReason.includes('pre-launch')
+          ) {
+            parsed.status = getUpstoxAccessToken()
+              ? 'AWAITING_MARKET_OPEN'
+              : 'AWAITING_UPSTOX_TOKEN';
+            parsed.statusReason =
+              'CNC Swing + Screener Engine ARMED! Waiting for 03:35 AM IST Upstox approval & 09:15 AM IST NSE open.';
+            parsed.tokenPromptSlotsSent = [];
+            this.justAutoLaunchedFromPreLaunch = true;
+          }
           return parsed;
         }
       }
@@ -451,6 +465,17 @@ export class TradingEngine {
   }
 
   private async bootstrapAutonomousEngine(): Promise<void> {
+    if (this.justAutoLaunchedFromPreLaunch) {
+      this.justAutoLaunchedFromPreLaunch = false;
+      this.persistState();
+      const promptRes = await requestUpstoxAccessTokenViaNotifier();
+      const promptNote = promptRes.ok
+        ? `Upstox WhatsApp/App prompt sent OK (${promptRes.message || 'Check WhatsApp/Upstox App'}).`
+        : `Upstox WhatsApp Prompt check: ${promptRes.error} (you can also use /login anytime).`;
+      void sendTelegramAlert(
+        `🚀 ARTHA QUANT LIVE & UNPAUSED!\nCNC Swing + Screener Engine is ARMED (${this.state.status}).\n${promptNote}\nOfficial post-reset approval also fires automatically at 03:35 AM, 05:00 AM & 08:45 AM IST.`
+      );
+    }
     try {
       if (getUpstoxAccessToken()) {
         const session = getIstMarketSession(
@@ -837,10 +862,17 @@ export class TradingEngine {
           ? '05:00 AM IST Reminder (Still Unapproved)'
           : 'Pre-Market Token Approval Needed';
 
-    void requestUpstoxAccessTokenViaNotifier();
-    void sendTelegramAlert(
-      `${label}: Upstox 24h token reset at 03:30 AM. Tap Approve on your Upstox WhatsApp/App notification once—zero repeat alerts after approval.`
-    );
+    void requestUpstoxAccessTokenViaNotifier().then((res) => {
+      if (res.ok) {
+        void sendTelegramAlert(
+          `${label}: Upstox 24h token reset at 03:30 AM. Tap Approve on your Upstox WhatsApp/App notification once—zero repeat alerts after approval.`
+        );
+      } else {
+        void sendTelegramAlert(
+          `🚨 ${label} FAILED (${res.error || 'Upstox Notifier error'}). Send /prompt to retry or /login for 1-Tap link.`
+        );
+      }
+    });
   }
 
   private handleExpiredUpstoxToken(errMsg: string): void {
