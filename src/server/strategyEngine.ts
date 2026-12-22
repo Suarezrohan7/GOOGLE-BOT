@@ -811,10 +811,10 @@ export class TradingEngine {
       return;
     }
 
-    // Wait quietly after 03:30 AM reset until 04:00 AM IST; send 1 prompt at 04:00, optional 1 nudge at 05:00 if unapproved, and 1 pre-market fallback at >=08:45 ONLY if still unapproved.
+    // Wait quietly after 03:30 AM reset until 03:35 AM IST; send 1 prompt at 03:35, optional 1 nudge at 05:00 if unapproved, and 1 pre-market fallback at >=08:45 ONLY if still unapproved.
     let slot: string | null = null;
-    if (clock.totalMins >= 240 && clock.totalMins < 300) {
-      slot = '0400';
+    if (clock.totalMins >= 215 && clock.totalMins < 300) {
+      slot = '0335';
     } else if (clock.totalMins >= 300 && clock.totalMins < 525) {
       slot = '0500';
     } else if (clock.totalMins >= 525 && clock.totalMins <= 930) {
@@ -831,8 +831,8 @@ export class TradingEngine {
     this.persistState();
 
     const label =
-      slot === '0400'
-        ? '04:00 AM IST Daily Approval'
+      slot === '0335'
+        ? '03:35 AM IST Daily Approval'
         : slot === '0500'
           ? '05:00 AM IST Reminder (Still Unapproved)'
           : 'Pre-Market Token Approval Needed';
@@ -2834,6 +2834,16 @@ export class TradingEngine {
     }
     if (cmd === '/resume') {
       this.resumeAutonomous();
+      if (!getUpstoxAccessToken()) {
+        const clk = this.getIstClock();
+        if (clk.totalMins >= 215 && clk.totalMins <= 930) {
+          const reqRes = await requestUpstoxAccessTokenViaNotifier();
+          return reqRes.ok
+            ? `Autonomous trading RESUMED (${this.state.status}) & WhatsApp/Upstox prompt sent now!`
+            : `Autonomous trading RESUMED (${this.state.status}). Prompt status: ${reqRes.error}`;
+        }
+        return `Autonomous trading RESUMED (${this.state.status}). Upstox resets at 03:30 AM IST — WhatsApp/App 1-Tap approval prompt will arrive automatically at 03:35 AM IST (or send /prompt now to test).`;
+      }
       return `Autonomous trading RESUMED (${this.state.status}).`;
     }
     if (cmd === '/kill') {
@@ -2919,10 +2929,13 @@ export class TradingEngine {
         }
         return;
       }
-      if (
-        this.state.status === 'HALTED_DAILY_LOSS' ||
-        (this.state.status === 'PAUSED' && this.state.positions.length === 0)
-      ) {
+      if (this.state.status === 'HALTED_DAILY_LOSS') {
+        return;
+      }
+      if (this.state.status === 'PAUSED' && this.state.positions.length === 0) {
+        if (!getUpstoxAccessToken()) {
+          this.maybeSendScheduledTokenPrompt();
+        }
         return;
       }
 
