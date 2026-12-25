@@ -374,6 +374,46 @@ async function startServer(): Promise<void> {
     res.json(result);
   });
 
+  app.post('/api/upstox/connect-manual', async (req, res) => {
+    const raw = typeof req.body?.value === 'string' ? req.body.value.trim() : '';
+    if (!raw) {
+      res.status(400).json({ error: 'Paste an Upstox access token or redirected ?code= URL.' });
+      return;
+    }
+    let syncCode: string | null = null;
+    if (raw.includes('code=')) {
+      try {
+        const parsedUrl = new URL(raw.startsWith('http') ? raw : `https://dummy.local/?${raw}`);
+        syncCode = parsedUrl.searchParams.get('code');
+      } catch {
+        const m = raw.match(/[?&]code=([^&\s]+)/);
+        if (m) syncCode = decodeURIComponent(m[1]);
+      }
+    }
+    if (syncCode) {
+      const ex = await exchangeUpstoxAuthCode(syncCode);
+      if (!ex.ok) {
+        res.status(400).json({ error: ex.error || 'Upstox auth code exchange failed.' });
+        return;
+      }
+    } else {
+      const cleanToken = raw.replace(/^Bearer\s+/i, '').trim();
+      saveUpstoxAccessToken(cleanToken);
+    }
+    const wasPaused = engine.getSnapshot().status === 'PAUSED';
+    engine.markTokenApprovedToday();
+    const syncRes = await engine.syncUpstoxAccountAndQuotes();
+    if (!wasPaused && syncRes.ok) {
+      engine.resumeAutonomous();
+    }
+    res.json({
+      ok: syncRes.ok,
+      error: syncRes.error,
+      summary: engine.getLivePortfolioSummaryText(),
+      state: engine.getSnapshot(),
+    });
+  });
+
   app.get('/api/upstox/notifier-webhook', (_req, res) => {
     res.status(200).json({ ok: true, status: 'upstox_notifier_ready' });
   });

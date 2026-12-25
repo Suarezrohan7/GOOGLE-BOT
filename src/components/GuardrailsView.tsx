@@ -23,6 +23,7 @@ export function GuardrailsView({
   const [form, setForm] = useState<GuardrailsConfig>(state.guardrails);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
   const [upstoxFeedback, setUpstoxFeedback] = useState<string | null>(null);
+  const [manualTokenInput, setManualTokenInput] = useState('');
   const [ipChecking, setIpChecking] = useState(false);
 
   useEffect(() => {
@@ -66,6 +67,31 @@ export function GuardrailsView({
       );
     } catch (err) {
       setUpstoxFeedback(err instanceof Error ? err.message : 'Request failed');
+    }
+  };
+
+  const handleConnectManualToken = async () => {
+    if (!manualTokenInput.trim()) return;
+    setUpstoxFeedback('Connecting Upstox token & pulling live holdings...');
+    try {
+      const resp = await fetch('/api/upstox/connect-manual', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ value: manualTokenInput.trim() }),
+      });
+      const json = (await resp.json()) as {
+        ok?: boolean;
+        summary?: string;
+        error?: string;
+      };
+      if (!resp.ok || json.error) {
+        setUpstoxFeedback(`Error: ${json.error || 'Token connect failed.'}`);
+      } else {
+        setManualTokenInput('');
+        setUpstoxFeedback(json.summary || 'Upstox connected and holdings synced!');
+      }
+    } catch (err) {
+      setUpstoxFeedback(err instanceof Error ? err.message : 'Connect failed');
     }
   };
 
@@ -379,12 +405,31 @@ export function GuardrailsView({
                 Check Upstox ₹ Balance
               </button>
             </div>
-            <div className="text-[11px] font-mono text-slate-400">
-              OAuth Redirect: /api/upstox/callback · Notifier Webhook: /api/upstox/notifier-webhook
+            <div className="text-[11px] font-mono text-slate-400 break-all">
+              Redirect URL: {typeof window !== 'undefined' ? `${window.location.origin}/api/upstox/callback` : '/api/upstox/callback'}
+              <br />
+              Notifier Webhook: /api/upstox/notifier-webhook
+            </div>
+
+            <div className="flex items-center gap-2 pt-1">
+              <input
+                type="password"
+                placeholder="Paste Upstox access_token (or ?code= url)..."
+                value={manualTokenInput}
+                onChange={(e) => setManualTokenInput(e.target.value)}
+                className="flex-1 px-2.5 py-1.5 text-xs font-mono bg-[#070B12] border border-slate-700 rounded text-slate-200"
+              />
+              <button
+                type="button"
+                onClick={handleConnectManualToken}
+                className="px-3 py-1.5 text-xs font-medium bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40 rounded transition-colors whitespace-nowrap cursor-pointer"
+              >
+                Connect Token
+              </button>
             </div>
 
             {upstoxFeedback && (
-              <div className="p-2.5 bg-[#070B12] border border-slate-800 rounded text-xs font-mono text-slate-300">
+              <div className="p-2.5 bg-[#070B12] border border-slate-800 rounded text-xs font-mono text-slate-300 whitespace-pre-line">
                 {upstoxFeedback}
               </div>
             )}
