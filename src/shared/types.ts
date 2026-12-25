@@ -360,3 +360,36 @@ export interface SwingBacktestResult extends BacktestResult {
   topCurrentPicks: SwingPickPreview[];
   sampleTrades: SwingSampleTrade[];
 }
+
+export interface AgentCommitteeVote {
+  agentName: string;
+  role: string;
+  status: 'BULLISH' | 'SELECTIVE' | 'CAUTIOUS';
+  score: number;
+  summary: string;
+}
+
+export interface AgentConsensusPick {
+  symbol: string;
+  sector: string;
+  ltp: number;
+  convictionScore: number;
+  consensusVerdict: 'STRONG_BUY' | 'WATCHLIST' | 'VETO';
+  phase: string;
+  swingSetup: 'SWING_BREAKOUT' | 'SWING_PULLBACK' | null;
+  stopLossInr: number;
+  targetInr: number;
+  agent1Fundamental: string;
+  agent2MacroNews: string;
+  agent3ChartRisk: string;
+}
+
+export interface MultiAgentBriefing {
+  generatedAt: string;
+  engineMode: 'GEMINI_MULTI_AGENT' | 'DETERMINISTIC_SWARM';
+  marketSessionLabel: string;
+  macroRegime: AiSupervisorReport['regimeAssessment'];
+  committeeVotes: AgentCommitteeVote[];
+  topConsensusPicks: AgentConsensusPick[];
+  executiveActionPlan: string;
+}

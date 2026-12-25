@@ -157,6 +157,33 @@ async function startServer(): Promise<void> {
     res.json(engine.getSnapshot());
   });
 
+  app.get('/api/agents/briefing', async (_req, res) => {
+    try {
+      const cached = engine.getMultiAgentBriefing();
+      if (cached) {
+        res.json({ briefing: cached });
+        return;
+      }
+      const briefing = await engine.triggerMultiAgentBriefing(false);
+      res.json({ briefing });
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : '3-Agent AI Swarm briefing unavailable.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/agents/briefing', async (_req, res) => {
+    try {
+      const briefing = await engine.triggerMultiAgentBriefing(true);
+      res.json({ briefing });
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : '3-Agent AI Swarm briefing failed.';
+      res.status(500).json({ error: message });
+    }
+  });
+
   app.post('/api/backtest', async (req, res) => {
     try {
       const snap = engine.getSnapshot();

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { ArrowRight, Brain, Download, RefreshCw, ShieldAlert } from 'lucide-react';
-import type { BotStateSnapshot, TradeRecord } from '../shared/types';
+import { ArrowRight, Bot, Brain, Download, RefreshCw, ShieldAlert } from 'lucide-react';
+import type { BotStateSnapshot, MultiAgentBriefing, TradeRecord } from '../shared/types';
 import { formatInr, formatSignedInr, formatSignedPct, formatTimeShort } from '../utils/format';
 import { AlphaScatterPlot } from './AlphaScatterPlot';
 import { EquityCurveChart } from './EquityCurveChart';
@@ -27,6 +27,9 @@ export function OverviewView({
   const [historyTrades, setHistoryTrades] = useState<TradeRecord[]>([]);
   const [tradeFilter, setTradeFilter] = useState<'ALL' | 'WINS' | 'LOSSES'>('ALL');
   const [tradeSearch, setTradeSearch] = useState('');
+  const [briefing, setBriefing] = useState<MultiAgentBriefing | null>(null);
+  const [briefingLoading, setBriefingLoading] = useState(false);
+  const [briefingError, setBriefingError] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -44,6 +47,29 @@ export function OverviewView({
       active = false;
     };
   }, [state.trades.length]);
+
+  const handleRunAgentBriefing = async (forceRefresh: boolean) => {
+    setBriefingLoading(true);
+    setBriefingError(null);
+    try {
+      const resp = await fetch('/api/agents/briefing', {
+        method: forceRefresh ? 'POST' : 'GET',
+      });
+      const json = (await resp.json()) as {
+        briefing?: MultiAgentBriefing;
+        error?: string;
+      };
+      if (!resp.ok || !json.briefing) {
+        setBriefingError(json?.error || 'Failed to run 3-Agent Swarm.');
+      } else {
+        setBriefing(json.briefing);
+      }
+    } catch (err) {
+      setBriefingError(err instanceof Error ? err.message : 'Agent request error.');
+    } finally {
+      setBriefingLoading(false);
+    }
+  };
 
   const handleQuickSync = async () => {
     setSyncing(true);
@@ -525,6 +551,152 @@ export function OverviewView({
             </div>
           ))}
         </div>
+      </div>
+
+      {/* Row 2B: 3-Agent AI Swarm (24/7 Screener + Macro + Chart Consensus Desk) */}
+      <div className="bg-[#0C121D] border border-slate-800 rounded p-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+          <div className="flex items-center gap-2.5">
+            <Bot className="w-4 h-4 text-emerald-400 shrink-0" />
+            <div>
+              <h2 className="text-sm font-semibold text-slate-100">
+                3-Agent AI Swarm · 24/7 Institutional Watchlist
+              </h2>
+              <p className="text-[11px] text-slate-400">
+                Runs anytime (including weekends &amp; NSE holidays) to rank affordable Monday CNC swing candidates. Phone command:{' '}
+                <span className="font-mono text-slate-300">/agents</span>
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {briefing && (
+              <span className="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 text-[10px] font-mono text-sky-300">
+                {briefing.engineMode}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => handleRunAgentBriefing(true)}
+              disabled={briefingLoading}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-950 bg-emerald-400 hover:bg-emerald-300 disabled:opacity-50 rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${briefingLoading ? 'animate-spin' : ''}`} />
+              {briefingLoading ? 'Agents Scanning Screener...' : 'Run 3-Agent Briefing'}
+            </button>
+          </div>
+        </div>
+
+        {briefingError && (
+          <div className="mb-3 p-2.5 bg-rose-950/60 border border-rose-500/40 rounded text-xs text-rose-200">
+            {briefingError}
+          </div>
+        )}
+
+        {briefing ? (
+          <div className="space-y-3">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              {briefing.committeeVotes.map((vote) => (
+                <div
+                  key={vote.agentName}
+                  className="bg-[#090E17] border border-slate-800 rounded p-3 space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-slate-100">{vote.agentName}</span>
+                    <span
+                      className={`text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded ${
+                        vote.status === 'BULLISH'
+                          ? 'bg-emerald-500/20 text-emerald-300'
+                          : vote.status === 'SELECTIVE'
+                            ? 'bg-sky-500/20 text-sky-300'
+                            : 'bg-amber-500/20 text-amber-300'
+                      }`}
+                    >
+                      {vote.status} · {vote.score}/100
+                    </span>
+                  </div>
+                  <div className="text-[10px] font-mono text-slate-500">{vote.role}</div>
+                  <p className="text-[11px] text-slate-300 leading-relaxed">{vote.summary}</p>
+                </div>
+              ))}
+            </div>
+
+            <div className="bg-[#090E17] border border-emerald-500/25 rounded p-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs text-slate-200 leading-relaxed">
+                <span className="font-semibold text-emerald-400">Executive Action Plan: </span>
+                {briefing.executiveActionPlan}
+              </div>
+              <span className="text-[10px] font-mono text-slate-500">
+                {briefing.marketSessionLabel} · {formatTimeShort(briefing.generatedAt)} IST
+              </span>
+            </div>
+
+            {briefing.topConsensusPicks.length > 0 && (
+              <div className="overflow-x-auto border border-slate-800 rounded">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-800 bg-[#090E17] text-slate-400 font-medium">
+                      <th className="py-2 px-3">Stock</th>
+                      <th className="py-2 px-2">Verdict</th>
+                      <th className="py-2 px-2 text-right">LTP</th>
+                      <th className="py-2 px-2 text-right">Conviction</th>
+                      <th className="py-2 px-2 text-right">SL / Target (+20%)</th>
+                      <th className="py-2 px-3">3-Agent Consensus Notes</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/70">
+                    {briefing.topConsensusPicks.slice(0, 6).map((pick) => (
+                      <tr key={pick.symbol} className="hover:bg-slate-800/30">
+                        <td className="py-2 px-3 font-semibold text-slate-100 whitespace-nowrap">
+                          {pick.symbol}{' '}
+                          <span className="text-[10px] font-mono font-normal text-slate-400">
+                            {pick.sector}
+                          </span>
+                        </td>
+                        <td className="py-2 px-2 font-mono text-[11px] whitespace-nowrap">
+                          <span
+                            className={`px-1.5 py-0.5 rounded font-semibold ${
+                              pick.consensusVerdict === 'STRONG_BUY'
+                                ? 'bg-emerald-500/20 text-emerald-300'
+                                : pick.consensusVerdict === 'WATCHLIST'
+                                  ? 'bg-sky-500/20 text-sky-300'
+                                  : 'bg-rose-500/20 text-rose-300'
+                            }`}
+                          >
+                            {pick.consensusVerdict}
+                          </span>
+                        </td>
+                        <td className="py-2 px-2 text-right font-mono tabular-nums text-slate-200">
+                          {formatInr(pick.ltp)}
+                        </td>
+                        <td className="py-2 px-2 text-right font-mono tabular-nums font-semibold text-emerald-400">
+                          {pick.convictionScore.toFixed(1)}/10
+                        </td>
+                        <td className="py-2 px-2 text-right font-mono tabular-nums text-[11px] whitespace-nowrap">
+                          <span className="text-rose-400">₹{pick.stopLossInr.toFixed(0)}</span>
+                          <span className="text-slate-600"> / </span>
+                          <span className="text-emerald-400">₹{pick.targetInr.toFixed(0)}</span>
+                        </td>
+                        <td className="py-2 px-3 text-[11px] text-slate-300">
+                          <div className="truncate max-w-md">{pick.agent1Fundamental}</div>
+                          <div className="text-[10px] font-mono text-slate-400 truncate max-w-md">
+                            {pick.agent3ChartRisk}
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="bg-[#090E17] border border-slate-800/80 rounded p-4 text-xs text-slate-400 flex flex-wrap items-center justify-between gap-2">
+            <span>
+              Click <span className="font-mono text-slate-200">Run 3-Agent Briefing</span> to convene Agent 1 (Screener 20Y Fundamentals), Agent 2 (Macro &amp; ET/Mint News), and Agent 3 (Stage-2 Daily Charts &amp; Demat Duplicate Guard) right now—even while NSE is closed.
+            </span>
+          </div>
+        )}
       </div>
 
       {/* Row 3: NSE Alpha Constellation Plot + Active Positions */}

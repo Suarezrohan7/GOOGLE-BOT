@@ -9,6 +9,7 @@ import type {
   GuardrailsConfig,
   InstrumentType,
   MarketTickerSnapshot,
+  MultiAgentBriefing,
   OrderSide,
   Position,
   RiskAuditEntry,
@@ -18,6 +19,7 @@ import type {
   StrategyId,
   TradeRecord,
 } from '../shared/types.ts';
+import { getCachedMultiAgentBriefing, runMultiAgentBriefing } from './aiAgents.ts';
 import { executeLiveUpstoxOrder, getBrokerStatuses } from './brokers.ts';
 import {
   calculateIndianTransactionCosts,
@@ -432,15 +434,18 @@ export class TradingEngine {
           if (
             parsed.status === 'PAUSED' &&
             typeof parsed.statusReason === 'string' &&
-            parsed.statusReason.includes('pre-launch')
+            (parsed.statusReason.includes('pre-launch') ||
+              parsed.statusReason.includes('Available Margin is ₹0'))
           ) {
             parsed.status = getUpstoxAccessToken()
               ? 'AWAITING_MARKET_OPEN'
               : 'AWAITING_UPSTOX_TOKEN';
             parsed.statusReason =
-              'CNC Swing + Screener Engine ARMED! Waiting for 03:35 AM IST Upstox approval & 09:15 AM IST NSE open.';
+              'CNC Swing + Screener Engine ARMED! Waiting for next NSE trading day (03:35 AM IST Upstox prompt & 09:15 AM IST open).';
             parsed.tokenPromptSlotsSent = [];
-            this.justAutoLaunchedFromPreLaunch = true;
+            if (parsed.statusReason.includes('pre-launch')) {
+              this.justAutoLaunchedFromPreLaunch = true;
+            }
           }
           return parsed;
         }
@@ -821,6 +826,17 @@ export class TradingEngine {
       return;
     }
 
+    const session = getIstMarketSession(
+      this.state.guardrails.autoSquareoffIst,
+      this.state.nifty50,
+      0,
+      this.state.indiaVix,
+      this.state.guardrails.vixThrottleThreshold
+    );
+    if (session.isWeekend || session.isHoliday) {
+      return;
+    }
+
     const clock = this.getIstClock();
     // Already approved after today's 03:30 IST reset -> zero repeat messages!
     if (this.state.tokenApprovedAfterResetIstDate === clock.istDateStr) {
@@ -934,6 +950,17 @@ export class TradingEngine {
         this.state.upstoxLiveBalanceInr = liveAvail;
         this.state.upstoxAccountError = null;
         this.state.upstoxLastSyncAt = new Date().toISOString();
+
+        if (
+          this.state.status === 'PAUSED' &&
+          typeof this.state.statusReason === 'string' &&
+          this.state.statusReason.includes('Available Margin is ₹0') &&
+          (liveTotal > 0 || this.state.positions.length > 0 || this.heldDematSymbols.size > 0)
+        ) {
+          this.state.status = 'AWAITING_MARKET_OPEN';
+          this.state.statusReason =
+            'Recovered Upstox balance / holdings automatically; engine armed for NSE open.';
+        }
 
         if (prevAvail === null || Math.abs(liveAvail - prevAvail) >= 1) {
           void sendTelegramAlert(
@@ -1660,6 +1687,14 @@ export class TradingEngine {
     return report;
   }
 
+  public getMultiAgentBriefing(): MultiAgentBriefing | null {
+    return getCachedMultiAgentBriefing();
+  }
+
+  public async triggerMultiAgentBriefing(forceRefresh = false): Promise<MultiAgentBriefing> {
+    return runMultiAgentBriefing(this.getSnapshot(), this.heldDematSymbols, forceRefresh);
+  }
+
   public async refreshStaticIp(): Promise<StaticIpInfo> {
     try {
       const controller = new AbortController();
@@ -2230,10 +2265,21 @@ export class TradingEngine {
 
     const hasSyncedCapital =
       this.state.upstoxLiveBalanceInr !== null || this.state.initialCapitalInr > 0;
+    const marketSessionNow = getIstMarketSession(
+      this.state.guardrails.autoSquareoffIst,
+      this.state.nifty50,
+      0,
+      this.state.indiaVix,
+      this.state.guardrails.vixThrottleThreshold
+    );
     const confirmedZeroBalance =
+      marketSessionNow.canExecuteOrders &&
       this.state.positions.length === 0 &&
+      this.heldDematSymbols.size === 0 &&
+      eq.usedMargin <= 0 &&
       eq.currentEquity <= 0 &&
-      this.state.upstoxLiveBalanceInr === 0;
+      this.state.upstoxLiveBalanceInr === 0 &&
+      this.consecutiveZeroFundsReadings >= 5;
     if (confirmedZeroBalance) {
       if (this.state.status !== 'PAUSED') {
         this.state.status = 'PAUSED';
@@ -2749,6 +2795,31 @@ export class TradingEngine {
         : `SWING SCAN (Budget ≤ ₹${Math.round(eqCap)}): No high-conviction Stage-2 BUY setups right now (strict quality filter active).`;
     }
 
+    if (cmd === '/agents' || cmd === '/ai') {
+      const briefing = await this.triggerMultiAgentBriefing(true);
+      const votesText = briefing.committeeVotes
+        .map((v) => `• ${v.agentName} [${v.status} ${v.score}/100]: ${v.summary}`)
+        .join('\n');
+      const picks = briefing.topConsensusPicks.slice(0, 4);
+      const picksText =
+        picks.length > 0
+          ? picks
+              .map(
+                (p) =>
+                  `- ${p.symbol} [${p.consensusVerdict} ${p.convictionScore}/10] LTP ₹${p.ltp} | SL ₹${p.stopLossInr} | Tgt ₹${p.targetInr} (${p.phase}${p.swingSetup ? ` · ${p.swingSetup}` : ''})`
+              )
+              .join('\n')
+          : '- No affordable consensus picks right now.';
+      return [
+        `3-AGENT AI SWARM (${briefing.engineMode})`,
+        `${briefing.marketSessionLabel} | Regime: ${briefing.macroRegime}`,
+        votesText,
+        'Top Monday Watchlist Consensus:',
+        picksText,
+        `Action Plan: ${briefing.executiveActionPlan}`,
+      ].join('\n');
+    }
+
     if (cmd === '/status' || cmd === '/balance' || cmd === '/start') {
       const balStr =
         snap.upstoxLiveBalanceInr !== null
@@ -2888,6 +2959,7 @@ export class TradingEngine {
       '/status | /balance | /holdings - Equity, Demat holdings & MTM',
       '/research <SYMBOL> - Full 20Y Screener + Technical institutional dossier',
       '/swingscan - Top affordable Screener BUY setups',
+      '/agents - Run 3-Agent AI Swarm (Fundamental + Macro + Chart)',
       '/ack <SYMBOL> - Acknowledge manual CDSL sell alert',
       '/login | /prompt | /code <url> - Upstox daily approval',
       '/pause | /resume | /kill - Engine controls',
@@ -2924,7 +2996,13 @@ export class TradingEngine {
         this.fiveMinClosedBars.clear();
         this.fiveMinCurrentBar.clear();
         this.openingRanges.clear();
-        if (this.state.status === 'HALTED_DAILY_LOSS' || this.state.status === 'COOLDOWN') {
+        if (
+          this.state.status === 'HALTED_DAILY_LOSS' ||
+          this.state.status === 'COOLDOWN' ||
+          (this.state.status === 'PAUSED' &&
+            typeof this.state.statusReason === 'string' &&
+            this.state.statusReason.includes('Available Margin is ₹0'))
+        ) {
           this.state.status = getUpstoxAccessToken()
             ? 'AWAITING_MARKET_OPEN'
             : 'AWAITING_UPSTOX_TOKEN';
@@ -2973,10 +3051,17 @@ export class TradingEngine {
 
       if (!getUpstoxAccessToken()) {
         const prevStatus = this.state.status;
-        this.state.status = 'AWAITING_UPSTOX_TOKEN';
-        this.state.statusReason =
-          'Waiting for daily Upstox token. Scheduled 04:00–05:00 IST WhatsApp approval active (zero repeat spam after approval).';
-        this.maybeSendScheduledTokenPrompt();
+        if (session.isWeekend || session.isHoliday) {
+          this.state.status = 'AWAITING_MARKET_OPEN';
+          this.state.statusReason = session.isHoliday
+            ? `NSE Holiday (${session.holidayName}) — AI Agents active 24/7 for watchlist prep; Upstox token & live CNC trading resume next trading morning (03:35 AM / 09:15 AM IST).`
+            : 'Weekend Market Closure (Sat/Sun) — AI Agents active 24/7 for Monday watchlist prep; Upstox token & live CNC trading resume Monday (03:35 AM / 09:15 AM IST).';
+        } else {
+          this.state.status = 'AWAITING_UPSTOX_TOKEN';
+          this.state.statusReason =
+            'Waiting for daily Upstox token. Scheduled 03:35 AM / 05:00 AM / 08:45 AM IST WhatsApp approval active (zero repeat spam after approval).';
+          this.maybeSendScheduledTokenPrompt();
+        }
         if (prevStatus !== this.state.status || this.state.tickCount % 20 === 0) {
           this.persistState();
         }
