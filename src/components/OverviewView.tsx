@@ -30,6 +30,9 @@ export function OverviewView({
   const [briefing, setBriefing] = useState<MultiAgentBriefing | null>(null);
   const [briefingLoading, setBriefingLoading] = useState(false);
   const [briefingError, setBriefingError] = useState<string | null>(null);
+  const [tokenInput, setTokenInput] = useState('');
+  const [tokenConnecting, setTokenConnecting] = useState(false);
+  const [tokenStatusMsg, setTokenStatusMsg] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -68,6 +71,36 @@ export function OverviewView({
       setBriefingError(err instanceof Error ? err.message : 'Agent request error.');
     } finally {
       setBriefingLoading(false);
+    }
+  };
+
+  const handleConnectTokenInBanner = async () => {
+    const val = tokenInput.trim();
+    if (!val) return;
+    setTokenConnecting(true);
+    setTokenStatusMsg(null);
+    try {
+      const resp = await fetch('/api/upstox/connect-manual', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ value: val }),
+      });
+      const json = (await resp.json()) as {
+        ok?: boolean;
+        summary?: string;
+        error?: string;
+      };
+      if (!resp.ok || json.error) {
+        setTokenStatusMsg(json.error || 'Failed to connect Upstox token.');
+      } else {
+        setTokenInput('');
+        setTokenStatusMsg(json.summary || 'Upstox connected and holdings synced!');
+        await onSyncUpstox();
+      }
+    } catch (err) {
+      setTokenStatusMsg(err instanceof Error ? err.message : 'Connect error.');
+    } finally {
+      setTokenConnecting(false);
     }
   };
 
@@ -220,28 +253,68 @@ export function OverviewView({
       {/* Status Banner for Token / Closed / Breaker States */}
       {state.status !== 'RUNNING' && (
         <div
-          className={`rounded border px-4 py-3 flex flex-wrap items-center justify-between gap-3 ${
+          className={`rounded border px-4 py-3 space-y-3 ${
             state.status === 'DEADMAN_LOCK' || state.status === 'HALTED_DAILY_LOSS'
               ? 'bg-rose-950/60 border-rose-500/40 text-rose-200'
               : 'bg-amber-950/40 border-amber-500/30 text-amber-200'
           }`}
         >
-          <div className="flex items-start gap-3">
-            <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
-            <div className="text-xs">
-              <span className="font-semibold font-mono">{state.status}: </span>
-              {state.statusReason}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
+              <div className="text-xs">
+                <span className="font-semibold font-mono">{state.status}: </span>
+                {state.statusReason}
+              </div>
             </div>
+            {state.status === 'AWAITING_UPSTOX_TOKEN' && state.upstoxOAuthConfigured && (
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <a
+                  href="/api/upstox/login"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-3 py-1.5 text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded transition-colors whitespace-nowrap"
+                >
+                  1-Tap OAuth Login
+                </a>
+              </div>
+            )}
           </div>
-          {state.status === 'AWAITING_UPSTOX_TOKEN' && state.upstoxOAuthConfigured && (
-            <a
-              href="/api/upstox/login"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="px-3 py-1.5 text-xs font-medium bg-emerald-400 hover:bg-emerald-300 text-slate-950 rounded transition-colors whitespace-nowrap shrink-0"
-            >
-              1-Tap Upstox Login
-            </a>
+
+          {state.status === 'AWAITING_UPSTOX_TOKEN' && (
+            <div className="pt-2 border-t border-amber-500/20 flex flex-col gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="password"
+                  placeholder="Paste Upstox Access Token (My Apps -> Generate Token) to view Holdings right here..."
+                  value={tokenInput}
+                  onChange={(e) => setTokenInput(e.target.value)}
+                  className="flex-1 min-w-[240px] px-3 py-1.5 text-xs font-mono bg-[#070B12] border border-amber-500/40 rounded text-slate-100 placeholder:text-slate-500"
+                />
+                <button
+                  type="button"
+                  onClick={handleConnectTokenInBanner}
+                  disabled={tokenConnecting || !tokenInput.trim()}
+                  className="px-3.5 py-1.5 text-xs font-medium bg-emerald-400 hover:bg-emerald-300 disabled:opacity-50 text-slate-950 rounded transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  {tokenConnecting ? 'Connecting...' : 'Connect & Show Holdings'}
+                </button>
+              </div>
+              <div className="text-[11px] text-amber-200/80">
+                If 1-Tap OAuth gives <span className="font-mono">UDAPI100068</span>, open{' '}
+                <span className="font-mono text-amber-100">account.upstox.com/developer/apps</span>{' '}
+                → My App → <span className="font-mono text-amber-100">Generate Token</span> and paste it above (or add{' '}
+                <span className="font-mono text-amber-100">
+                  {typeof window !== 'undefined' ? `${window.location.origin}/api/upstox/callback` : '/api/upstox/callback'}
+                </span>{' '}
+                to Redirect URL).
+              </div>
+              {tokenStatusMsg && (
+                <div className="p-2 rounded bg-[#070B12] border border-slate-800 text-xs font-mono text-slate-200 whitespace-pre-line">
+                  {tokenStatusMsg}
+                </div>
+              )}
+            </div>
           )}
         </div>
       )}
