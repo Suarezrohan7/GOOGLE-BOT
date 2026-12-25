@@ -630,6 +630,7 @@ export async function fetchUpstoxHoldings(): Promise<{
         t1_quantity?: number;
         average_price?: number;
         last_price?: number;
+        close_price?: number;
         pnl?: number;
       }>;
       errors?: Array<{ message?: string }>;
@@ -658,7 +659,7 @@ export async function fetchUpstoxHoldings(): Promise<{
           t1Quantity: t1Qty,
           totalQty: qty + t1Qty,
           averagePrice: Number(h.average_price ?? 0),
-          lastPrice: Number(h.last_price ?? 0),
+          lastPrice: Number(h.last_price || h.close_price || 0),
           pnl: Number(h.pnl ?? 0),
         };
       })

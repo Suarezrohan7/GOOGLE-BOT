@@ -1068,103 +1068,104 @@ export class TradingEngine {
         : Promise.resolve(null),
     ]);
 
+    const activeKeys = new Set<string>();
+
+    // Track settled + T+1 Demat holdings even if short-term-positions fails on a holiday
+    if (holdingsRes?.ok) {
+      this.heldDematSymbols.clear();
+      for (const h of holdingsRes.holdings) {
+        if (h.totalQty <= 0) continue;
+        const symUpper = h.symbol.toUpperCase();
+        this.heldDematSymbols.add(symUpper);
+        activeKeys.add(symUpper);
+        if (h.instrumentToken) activeKeys.add(h.instrumentToken);
+
+        const existingIdx = this.state.positions.findIndex(
+          (p) =>
+            p.symbol.toUpperCase() === symUpper ||
+            (h.instrumentToken && p.instrumentKey === h.instrumentToken)
+        );
+        const ticker = this.state.tickers.find((t) => t.symbol.toUpperCase() === symUpper);
+        const curPx = round2(
+          ticker && ticker.ltp > 0
+            ? ticker.ltp
+            : h.lastPrice > 0
+              ? h.lastPrice
+              : h.averagePrice
+        );
+        if (existingIdx !== -1) {
+          const existing = { ...this.state.positions[existingIdx] };
+          if (existing.productType === 'CNC' && existing.qty !== h.totalQty && h.totalQty > 0) {
+            existing.qty = h.totalQty;
+          }
+          this.state.positions[existingIdx] =
+            curPx > 0 ? this.applyEquityPositionMtm(existing, curPx) : existing;
+        } else if (h.averagePrice > 0) {
+          const meta = NSE_UNIVERSE.find((u) => u.symbol === symUpper);
+          const tech = this.dailyCandlesMap.get(symUpper)
+            ? analyzeDailyTechnicalStructure(this.dailyCandlesMap.get(symUpper)!, curPx)
+            : null;
+          const dAtr = tech?.dailyAtr14 ?? round2(h.averagePrice * 0.025);
+          const stopDist = Math.min(
+            h.averagePrice * 0.075,
+            Math.max(dAtr * 2.2, h.averagePrice * 0.055)
+          );
+          const stopLoss = round2(Math.max(1, h.averagePrice - stopDist));
+          const takeProfit = round2(h.averagePrice + Math.max(dAtr * 6.0, h.averagePrice * 0.2));
+          const entryCharges = calculateIndianTransactionCosts(
+            h.averagePrice,
+            h.totalQty,
+            'BUY',
+            'CNC',
+            'EQUITY'
+          ).totalChargesInr;
+          const mtmInr = round2((curPx - h.averagePrice) * h.totalQty - entryCharges);
+          this.state.positions.push({
+            id: `UPX-HOLD-${symUpper}`,
+            symbol: symUpper,
+            instrumentKey: h.instrumentToken || resolveUpstoxInstrumentKey(symUpper),
+            instrumentType: 'EQUITY',
+            sector: meta?.sector || 'Banking',
+            side: 'BUY',
+            qty: h.totalQty,
+            entryPrice: round2(h.averagePrice),
+            currentPrice: curPx,
+            stopLoss,
+            trailingStop: null,
+            takeProfit,
+            strategyId: 'SWING_BREAKOUT',
+            productType: 'CNC',
+            entryChargesInr: entryCharges,
+            unrealizedPnlInr: mtmInr,
+            riskAmountInr: round2(stopDist * h.totalQty),
+            highestPriceSeen: Math.max(round2(h.averagePrice), curPx),
+            openedAt: new Date().toISOString(),
+          });
+          this.addRiskAudit({
+            symbol: symUpper,
+            side: 'BUY',
+            requestedQty: h.totalQty,
+            approvedQty: h.totalQty,
+            strategyId: 'SWING_BREAKOUT',
+            decision: 'APPROVED',
+            rule: 'UPSTOX_DEMAT_HOLDING_SYNCED',
+            reason: `Adopted settled/T+1 Upstox CNC holding: ${h.totalQty} ${symUpper} @ ₹${h.averagePrice.toFixed(2)} (SL ₹${stopLoss.toFixed(1)}, TP ₹${takeProfit.toFixed(1)}).`,
+          });
+          void sendTelegramAlert(
+            `PORTFOLIO HOLDING TRACKED (${symUpper})\n${h.totalQty} shares (CNC) | Avg ₹${h.averagePrice.toFixed(2)} -> LTP ₹${curPx.toFixed(2)}\nEst Net P&L: ${mtmInr >= 0 ? '+' : ''}₹${mtmInr.toFixed(0)}\nStop Loss: ₹${stopLoss.toFixed(2)} | Trail Arms: ₹${(h.averagePrice * 1.085).toFixed(2)} (+8.5%) | TP Target: ₹${takeProfit.toFixed(2)}`
+          );
+        }
+      }
+    } else {
+      for (const sym of this.heldDematSymbols) {
+        activeKeys.add(sym);
+      }
+    }
+
     if (livePosRes.ok) {
-      const activeKeys = new Set<string>();
       const dayList = livePosRes.dayPositions ?? livePosRes.positions;
       const syncClock = this.getIstClock();
       const todayIst = syncClock.istDateStr;
-
-      // Track settled + T+1 Demat holdings so cross-day duplicate buys (e.g. Monday INFY -> Tuesday INFY) are strictly blocked
-      if (holdingsRes?.ok) {
-        this.heldDematSymbols.clear();
-        for (const h of holdingsRes.holdings) {
-          if (h.totalQty <= 0) continue;
-          const symUpper = h.symbol.toUpperCase();
-          this.heldDematSymbols.add(symUpper);
-          activeKeys.add(symUpper);
-          if (h.instrumentToken) activeKeys.add(h.instrumentToken);
-
-          const existingIdx = this.state.positions.findIndex(
-            (p) =>
-              p.symbol.toUpperCase() === symUpper ||
-              (h.instrumentToken && p.instrumentKey === h.instrumentToken)
-          );
-          const ticker = this.state.tickers.find((t) => t.symbol.toUpperCase() === symUpper);
-          const curPx = round2(
-            ticker && ticker.ltp > 0
-              ? ticker.ltp
-              : h.lastPrice > 0
-                ? h.lastPrice
-                : h.averagePrice
-          );
-          if (existingIdx !== -1) {
-            const existing = { ...this.state.positions[existingIdx] };
-            if (existing.productType === 'CNC' && existing.qty !== h.totalQty && h.totalQty > 0) {
-              existing.qty = h.totalQty;
-            }
-            this.state.positions[existingIdx] =
-              curPx > 0 ? this.applyEquityPositionMtm(existing, curPx) : existing;
-          } else if (h.averagePrice > 0) {
-            const meta = NSE_UNIVERSE.find((u) => u.symbol === symUpper);
-            const tech = this.dailyCandlesMap.get(symUpper)
-              ? analyzeDailyTechnicalStructure(this.dailyCandlesMap.get(symUpper)!, curPx)
-              : null;
-            const dAtr = tech?.dailyAtr14 ?? round2(h.averagePrice * 0.025);
-            const stopDist = Math.min(
-              h.averagePrice * 0.075,
-              Math.max(dAtr * 2.2, h.averagePrice * 0.055)
-            );
-            const stopLoss = round2(Math.max(1, h.averagePrice - stopDist));
-            const takeProfit = round2(h.averagePrice + Math.max(dAtr * 6.0, h.averagePrice * 0.2));
-            const entryCharges = calculateIndianTransactionCosts(
-              h.averagePrice,
-              h.totalQty,
-              'BUY',
-              'CNC',
-              'EQUITY'
-            ).totalChargesInr;
-            const mtmInr = round2((curPx - h.averagePrice) * h.totalQty - entryCharges);
-            this.state.positions.push({
-              id: `UPX-HOLD-${symUpper}`,
-              symbol: symUpper,
-              instrumentKey: h.instrumentToken || resolveUpstoxInstrumentKey(symUpper),
-              instrumentType: 'EQUITY',
-              sector: meta?.sector || 'Banking',
-              side: 'BUY',
-              qty: h.totalQty,
-              entryPrice: round2(h.averagePrice),
-              currentPrice: curPx,
-              stopLoss,
-              trailingStop: null,
-              takeProfit,
-              strategyId: 'SWING_BREAKOUT',
-              productType: 'CNC',
-              entryChargesInr: entryCharges,
-              unrealizedPnlInr: mtmInr,
-              riskAmountInr: round2(stopDist * h.totalQty),
-              highestPriceSeen: Math.max(round2(h.averagePrice), curPx),
-              openedAt: new Date().toISOString(),
-            });
-            this.addRiskAudit({
-              symbol: symUpper,
-              side: 'BUY',
-              requestedQty: h.totalQty,
-              approvedQty: h.totalQty,
-              strategyId: 'SWING_BREAKOUT',
-              decision: 'APPROVED',
-              rule: 'UPSTOX_DEMAT_HOLDING_SYNCED',
-              reason: `Adopted settled/T+1 Upstox CNC holding: ${h.totalQty} ${symUpper} @ ₹${h.averagePrice.toFixed(2)} (SL ₹${stopLoss.toFixed(1)}, TP ₹${takeProfit.toFixed(1)}).`,
-            });
-            void sendTelegramAlert(
-              `PORTFOLIO HOLDING TRACKED (${symUpper})\n${h.totalQty} shares (CNC) | Avg ₹${h.averagePrice.toFixed(2)} -> LTP ₹${curPx.toFixed(2)}\nEst Net P&L: ${mtmInr >= 0 ? '+' : ''}₹${mtmInr.toFixed(0)}\nStop Loss: ₹${stopLoss.toFixed(2)} | Trail Arms: ₹${(h.averagePrice * 1.085).toFixed(2)} (+8.5%) | TP Target: ₹${takeProfit.toFixed(2)}`
-            );
-          }
-        }
-      } else {
-        for (const sym of this.heldDematSymbols) {
-          activeKeys.add(sym);
-        }
-      }
 
       // 3a. Adopt or qty-sync any open intraday/CNC positions currently live on Upstox short-term book
       for (const lp of livePosRes.positions) {

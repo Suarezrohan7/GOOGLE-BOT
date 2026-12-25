@@ -9,6 +9,7 @@ import { TradingEngine } from './src/server/strategyEngine.ts';
 import {
   authorizeUpstoxWebsocket,
   exchangeUpstoxAuthCode,
+  fetchUpstoxHoldings,
   requestUpstoxAccessTokenViaNotifier,
   saveUpstoxAccessToken,
 } from './src/server/upstoxClient.ts';
@@ -283,6 +284,20 @@ async function startServer(): Promise<void> {
       return;
     }
     res.json(result);
+  });
+
+  app.get('/api/upstox/holdings', async (_req, res) => {
+    const result = await fetchUpstoxHoldings();
+    if (!result.ok) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    await engine.syncUpstoxAccountAndQuotes();
+    res.json({
+      holdings: result.holdings,
+      summary: engine.getLivePortfolioSummaryText(),
+      state: engine.getSnapshot(),
+    });
   });
 
   app.get('/api/upstox/ws-authorize', async (_req, res) => {
