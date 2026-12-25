@@ -345,7 +345,7 @@ async function startServer(): Promise<void> {
     void sendTelegramAlert(
       `UPSTOX CONNECTED (OAuth Login)\nLive Balance: ${balCallbackStr}\nStatus: ${afterCallback.status}${
         wasPaused ? ' (Paused — 0 trades until /resume)' : ''
-      }`
+      }\n${engine.getLivePortfolioSummaryText()}`
     );
     res.redirect('/');
   });
@@ -399,7 +399,7 @@ async function startServer(): Promise<void> {
     void sendTelegramAlert(
       `UPSTOX WHATSAPP APPROVED!\nLive Balance: ${balWebhookStr}\nStatus: ${afterWebhook.status}${
         wasPaused ? ' (Paused — 0 trades until /resume)' : ''
-      }`
+      }\n${engine.getLivePortfolioSummaryText()}`
     );
     res.status(200).json({ ok: true, status: 'token_received' });
   });

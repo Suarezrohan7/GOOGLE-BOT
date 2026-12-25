@@ -1036,15 +1036,23 @@ export class TradingEngine {
       if (idxSnap.indiaVix) this.state.indiaVix = round2(idxSnap.indiaVix);
     }
 
-    // 2c. Update mark-to-market for any live CE/PE option position
-    for (const pos of this.state.positions) {
-      if (
-        pos.instrumentKey &&
-        (pos.instrumentType === 'OPTION_CE' || pos.instrumentType === 'OPTION_PE')
-      ) {
+    // 2c. Update mark-to-market for options AND any equity position not in this.state.tickers (e.g. direct Portfolio holdings)
+    for (let i = 0; i < this.state.positions.length; i++) {
+      const pos = this.state.positions[i];
+      if (!pos.instrumentKey) continue;
+      const isOpt = pos.instrumentType === 'OPTION_CE' || pos.instrumentType === 'OPTION_PE';
+      const inUniverse = this.state.tickers.some(
+        (t) => t.symbol.toUpperCase() === pos.symbol.toUpperCase() && t.ltp > 0
+      );
+      if (isOpt) {
         const optQ = await fetchUpstoxSingleQuote(pos.instrumentKey);
         if (optQ.ok && optQ.ltp && optQ.ltp > 0) {
           this.updateOptionPositionMarkToMarket(pos.id, optQ.ltp);
+        }
+      } else if (!inUniverse) {
+        const eqQ = await fetchUpstoxSingleQuote(pos.instrumentKey);
+        if (eqQ.ok && eqQ.ltp && eqQ.ltp > 0) {
+          this.state.positions[i] = this.applyEquityPositionMtm(pos, eqQ.ltp);
         }
       }
     }
@@ -1076,7 +1084,7 @@ export class TradingEngine {
           activeKeys.add(symUpper);
           if (h.instrumentToken) activeKeys.add(h.instrumentToken);
 
-          const existing = this.state.positions.find(
+          const existingIdx = this.state.positions.findIndex(
             (p) =>
               p.symbol.toUpperCase() === symUpper ||
               (h.instrumentToken && p.instrumentKey === h.instrumentToken)
@@ -1089,11 +1097,13 @@ export class TradingEngine {
                 ? h.lastPrice
                 : h.averagePrice
           );
-          if (existing) {
+          if (existingIdx !== -1) {
+            const existing = { ...this.state.positions[existingIdx] };
             if (existing.productType === 'CNC' && existing.qty !== h.totalQty && h.totalQty > 0) {
               existing.qty = h.totalQty;
             }
-            if (curPx > 0) existing.currentPrice = curPx;
+            this.state.positions[existingIdx] =
+              curPx > 0 ? this.applyEquityPositionMtm(existing, curPx) : existing;
           } else if (h.averagePrice > 0) {
             const meta = NSE_UNIVERSE.find((u) => u.symbol === symUpper);
             const tech = this.dailyCandlesMap.get(symUpper)
@@ -1105,7 +1115,7 @@ export class TradingEngine {
               Math.max(dAtr * 2.2, h.averagePrice * 0.055)
             );
             const stopLoss = round2(Math.max(1, h.averagePrice - stopDist));
-            const takeProfit = round2(h.averagePrice + Math.max(dAtr * 5.0, h.averagePrice * 0.18));
+            const takeProfit = round2(h.averagePrice + Math.max(dAtr * 6.0, h.averagePrice * 0.2));
             const entryCharges = calculateIndianTransactionCosts(
               h.averagePrice,
               h.totalQty,
@@ -1113,6 +1123,7 @@ export class TradingEngine {
               'CNC',
               'EQUITY'
             ).totalChargesInr;
+            const mtmInr = round2((curPx - h.averagePrice) * h.totalQty - entryCharges);
             this.state.positions.push({
               id: `UPX-HOLD-${symUpper}`,
               symbol: symUpper,
@@ -1129,7 +1140,7 @@ export class TradingEngine {
               strategyId: 'SWING_BREAKOUT',
               productType: 'CNC',
               entryChargesInr: entryCharges,
-              unrealizedPnlInr: round2((curPx - h.averagePrice) * h.totalQty - entryCharges),
+              unrealizedPnlInr: mtmInr,
               riskAmountInr: round2(stopDist * h.totalQty),
               highestPriceSeen: Math.max(round2(h.averagePrice), curPx),
               openedAt: new Date().toISOString(),
@@ -1142,8 +1153,11 @@ export class TradingEngine {
               strategyId: 'SWING_BREAKOUT',
               decision: 'APPROVED',
               rule: 'UPSTOX_DEMAT_HOLDING_SYNCED',
-              reason: `Adopted settled/T+1 Upstox CNC holding: ${h.totalQty} ${symUpper} @ ₹${h.averagePrice.toFixed(2)} (SL ₹${stopLoss.toFixed(1)}, Target ₹${takeProfit.toFixed(1)}).`,
+              reason: `Adopted settled/T+1 Upstox CNC holding: ${h.totalQty} ${symUpper} @ ₹${h.averagePrice.toFixed(2)} (SL ₹${stopLoss.toFixed(1)}, TP ₹${takeProfit.toFixed(1)}).`,
             });
+            void sendTelegramAlert(
+              `PORTFOLIO HOLDING TRACKED (${symUpper})\n${h.totalQty} shares (CNC) | Avg ₹${h.averagePrice.toFixed(2)} -> LTP ₹${curPx.toFixed(2)}\nEst Net P&L: ${mtmInr >= 0 ? '+' : ''}₹${mtmInr.toFixed(0)}\nStop Loss: ₹${stopLoss.toFixed(2)} | Trail Arms: ₹${(h.averagePrice * 1.085).toFixed(2)} (+8.5%) | TP Target: ₹${takeProfit.toFixed(2)}`
+            );
           }
         }
       } else {
@@ -1170,11 +1184,15 @@ export class TradingEngine {
         const liveCur = round2(lp.lastPrice > 0 ? lp.lastPrice : liveEntry);
 
         if (existing) {
+          const idx = this.state.positions.findIndex((p) => p.id === existing.id);
           if (existing.qty !== lp.quantity && liveEntry > 0) {
             existing.qty = lp.quantity;
             existing.entryPrice = liveEntry;
           }
-          if (liveCur > 0) existing.currentPrice = liveCur;
+          if (idx !== -1) {
+            this.state.positions[idx] =
+              liveCur > 0 ? this.applyEquityPositionMtm(existing, liveCur) : existing;
+          }
         } else if (liveEntry > 0) {
           const ticker = this.state.tickers.find((t) => t.symbol.toUpperCase() === symUpper);
           const meta = NSE_UNIVERSE.find((u) => u.symbol === symUpper);
@@ -1197,7 +1215,7 @@ export class TradingEngine {
           const stopLoss = round2(Math.max(1, liveEntry - stopDist));
           const takeProfit =
             prod === 'CNC'
-              ? round2(liveEntry + Math.max(atr * 5.0, liveEntry * 0.18))
+              ? round2(liveEntry + Math.max(atr * 6.0, liveEntry * 0.2))
               : round2(liveEntry + Math.max(atr * 2.2, stopDist * 1.8));
           const instType: InstrumentType = isOpt ? 'OPTION_CE' : 'EQUITY';
           const entryCharges = calculateIndianTransactionCosts(
@@ -1537,7 +1555,26 @@ export class TradingEngine {
     this.persistState();
   }
 
+  public getLivePortfolioSummaryText(): string {
+    if (this.state.positions.length === 0) {
+      return 'Portfolio: No open Demat/CNC holdings in Upstox.';
+    }
+    const lines = [`Portfolio Holdings Tracked (${this.state.positions.length}):`];
+    for (const p of this.state.positions) {
+      const pct = p.entryPrice > 0 ? ((p.currentPrice - p.entryPrice) / p.entryPrice) * 100 : 0;
+      const activeSl = p.trailingStop ?? p.stopLoss;
+      const slTag = p.trailingStop !== null ? 'Trail SL' : 'SL';
+      lines.push(
+        `• ${p.symbol} x${p.qty} (${p.productType}) | Avg ₹${p.entryPrice.toFixed(2)} -> LTP ₹${p.currentPrice.toFixed(2)} (${pct >= 0 ? '+' : ''}${pct.toFixed(1)}% | Net ${p.unrealizedPnlInr >= 0 ? '+' : ''}₹${p.unrealizedPnlInr.toFixed(0)})\n  ${slTag}: ₹${activeSl.toFixed(2)} | TP Target: ₹${p.takeProfit.toFixed(2)}${p.pendingManualSell ? ` [🚨 SELL NOW: ${p.manualSellReason}]` : ''}`
+      );
+    }
+    return lines.join('\n');
+  }
+
   public resetEngine(newCapitalInr?: number): void {
+    const prevPositions = this.state.positions.map((p) => ({ ...p }));
+    const prevBal = this.state.upstoxLiveBalanceInr;
+    const prevApprovedDate = this.state.tokenApprovedAfterResetIstDate;
     const fresh = this.createInitialState();
     const targetCap =
       newCapitalInr !== undefined && newCapitalInr >= 0
@@ -1546,6 +1583,9 @@ export class TradingEngine {
     fresh.guardrails = { ...this.state.guardrails, allocatedCapitalInr: targetCap };
     fresh.initialCapitalInr = targetCap;
     fresh.peakEquityInr = targetCap;
+    fresh.positions = prevPositions;
+    fresh.upstoxLiveBalanceInr = prevBal;
+    fresh.tokenApprovedAfterResetIstDate = prevApprovedDate;
     fresh.equityCurve[0].equityInr = targetCap;
     fresh.equityCurve[0].survivalFloorInr = computeSurvivalFloor(
       targetCap,
@@ -2118,6 +2158,70 @@ export class TradingEngine {
     });
   }
 
+  private applyEquityPositionMtm(
+    pos: Position,
+    livePrice: number,
+    atrHint = 0
+  ): Position {
+    if (livePrice <= 0) return pos;
+    const curPx = round2(livePrice);
+    const diff = pos.side === 'BUY' ? curPx - pos.entryPrice : pos.entryPrice - curPx;
+    const unrealizedPnlInr = round2(diff * pos.qty - pos.entryChargesInr);
+    const highestPriceSeen = Math.max(pos.highestPriceSeen ?? pos.entryPrice, curPx);
+
+    let trailingStop = pos.trailingStop;
+    if (pos.productType === 'CNC') {
+      // Swing trailing stop: activates at +8.5% gain (locks +2.5% / Daily 50-DMA / 2.5x ATR), tightens at +15% (+9% lock)
+      if (highestPriceSeen >= pos.entryPrice * 1.085) {
+        const candles = this.dailyCandlesMap.get(pos.symbol);
+        const tech = candles ? analyzeDailyTechnicalStructure(candles, curPx) : null;
+        const dailyAtr = tech?.dailyAtr14 ?? round2(pos.entryPrice * 0.025);
+        const isBigWinner = highestPriceSeen >= pos.entryPrice * 1.15;
+        const sma50Floor = tech ? tech.sma50 * 0.988 : pos.entryPrice * 1.02;
+        const atrMult = isBigWinner ? 2.0 : 2.5;
+        const pctTrail = isBigWinner ? highestPriceSeen * 0.945 : highestPriceSeen * 0.935;
+        const minLock = isBigWinner ? pos.entryPrice * 1.09 : pos.entryPrice * 1.025;
+        const trailCandidate = round2(
+          Math.max(minLock, Math.min(pctTrail, highestPriceSeen - dailyAtr * atrMult), sma50Floor)
+        );
+        trailingStop =
+          trailingStop === null ? trailCandidate : Math.max(trailingStop, trailCandidate);
+      }
+    } else {
+      const feeBufferPerUnit = (pos.entryChargesInr * 2.2) / Math.max(1, pos.qty);
+      const effAtr = atrHint > 0 ? atrHint : round2(pos.entryPrice * 0.01);
+      if (unrealizedPnlInr >= pos.riskAmountInr * 1.25 && pos.side === 'BUY' && curPx > pos.entryPrice) {
+        const lockHalfGain = pos.entryPrice + (curPx - pos.entryPrice) * 0.55;
+        const trailCandidate = round2(
+          Math.max(pos.entryPrice + feeBufferPerUnit, lockHalfGain, curPx - effAtr * 0.55)
+        );
+        trailingStop =
+          trailingStop === null ? trailCandidate : Math.max(trailingStop, trailCandidate);
+      } else if (unrealizedPnlInr >= pos.riskAmountInr * 0.6) {
+        const trailCandidate =
+          pos.side === 'BUY'
+            ? round2(Math.max(pos.entryPrice + feeBufferPerUnit, curPx - effAtr * 0.7))
+            : round2(Math.min(pos.entryPrice - feeBufferPerUnit, curPx + effAtr * 0.7));
+        if (trailingStop === null) {
+          trailingStop = trailCandidate;
+        } else {
+          trailingStop =
+            pos.side === 'BUY'
+              ? Math.max(trailingStop, trailCandidate)
+              : Math.min(trailingStop, trailCandidate);
+        }
+      }
+    }
+
+    return {
+      ...pos,
+      currentPrice: curPx,
+      unrealizedPnlInr,
+      trailingStop,
+      highestPriceSeen,
+    };
+  }
+
   private updatePositionsMarkToMarket(): void {
     this.state.positions = this.state.positions.map((pos) => {
       if (pos.instrumentType === 'OPTION_CE' || pos.instrumentType === 'OPTION_PE') {
@@ -2125,67 +2229,7 @@ export class TradingEngine {
       }
       const ticker = this.state.tickers.find((t) => t.symbol === pos.symbol);
       if (!ticker || ticker.ltp <= 0) return pos;
-      const diff =
-        pos.side === 'BUY'
-          ? ticker.ltp - pos.entryPrice
-          : pos.entryPrice - ticker.ltp;
-      const unrealizedPnlInr = round2(diff * pos.qty - pos.entryChargesInr);
-      const highestPriceSeen = Math.max(pos.highestPriceSeen ?? pos.entryPrice, ticker.ltp);
-
-      let trailingStop = pos.trailingStop;
-      if (pos.productType === 'CNC') {
-        // Swing trailing stop: activates at +8.5% gain (locks +2.5% / Daily 50-DMA / 2.5x ATR), tightens at +15% (+9% lock)
-        if (highestPriceSeen >= pos.entryPrice * 1.085) {
-          const candles = this.dailyCandlesMap.get(pos.symbol);
-          const tech = candles ? analyzeDailyTechnicalStructure(candles, ticker.ltp) : null;
-          const dailyAtr = tech?.dailyAtr14 ?? round2(pos.entryPrice * 0.025);
-          const isBigWinner = highestPriceSeen >= pos.entryPrice * 1.15;
-          const sma50Floor = tech ? tech.sma50 * 0.988 : pos.entryPrice * 1.02;
-          const atrMult = isBigWinner ? 2.0 : 2.5;
-          const pctTrail = isBigWinner ? highestPriceSeen * 0.945 : highestPriceSeen * 0.935;
-          const minLock = isBigWinner ? pos.entryPrice * 1.09 : pos.entryPrice * 1.025;
-          const trailCandidate = round2(
-            Math.max(minLock, Math.min(pctTrail, highestPriceSeen - dailyAtr * atrMult), sma50Floor)
-          );
-          trailingStop =
-            trailingStop === null ? trailCandidate : Math.max(trailingStop, trailCandidate);
-        }
-      } else {
-        const feeBufferPerUnit = (pos.entryChargesInr * 2.2) / Math.max(1, pos.qty);
-        if (unrealizedPnlInr >= pos.riskAmountInr * 1.25 && pos.side === 'BUY' && ticker.ltp > pos.entryPrice) {
-          const lockHalfGain = pos.entryPrice + (ticker.ltp - pos.entryPrice) * 0.55;
-          const trailCandidate = round2(
-            Math.max(pos.entryPrice + feeBufferPerUnit, lockHalfGain, ticker.ltp - ticker.atr14 * 0.55)
-          );
-          trailingStop =
-            trailingStop === null ? trailCandidate : Math.max(trailingStop, trailCandidate);
-        } else if (unrealizedPnlInr >= pos.riskAmountInr * 0.6) {
-          const trailCandidate =
-            pos.side === 'BUY'
-              ? round2(
-                  Math.max(pos.entryPrice + feeBufferPerUnit, ticker.ltp - ticker.atr14 * 0.7)
-                )
-              : round2(
-                  Math.min(pos.entryPrice - feeBufferPerUnit, ticker.ltp + ticker.atr14 * 0.7)
-                );
-          if (trailingStop === null) {
-            trailingStop = trailCandidate;
-          } else {
-            trailingStop =
-              pos.side === 'BUY'
-                ? Math.max(trailingStop, trailCandidate)
-                : Math.min(trailingStop, trailCandidate);
-          }
-        }
-      }
-
-      return {
-        ...pos,
-        currentPrice: ticker.ltp,
-        unrealizedPnlInr,
-        trailingStop,
-        highestPriceSeen,
-      };
+      return this.applyEquityPositionMtm(pos, ticker.ltp, ticker.atr14);
     });
   }
 
@@ -2213,10 +2257,13 @@ export class TradingEngine {
 
       if (hitReason) {
         if (pos.productType === 'CNC' && !ddpiEnabled) {
-          // NON-DDPI SEMI-AUTO MODE: Never call failing CDSL eDIS sell API; ping Priority-5 alerts every 2 mins until sold manually or /ack!
+          // NON-DDPI SEMI-AUTO MODE: Never call failing CDSL eDIS sell API; ping Priority-5 alerts every 2 mins live (or initial pre-open alert off-hours) until sold manually or /ack!
           pos.pendingManualSell = true;
           pos.manualSellReason = hitReason;
-          if (inNseHours && (!pos.lastSellAlertAtMs || Date.now() - pos.lastSellAlertAtMs >= 120_000)) {
+          const shouldAlertLive =
+            inNseHours && (!pos.lastSellAlertAtMs || Date.now() - pos.lastSellAlertAtMs >= 120_000);
+          const shouldAlertPreOpen = !inNseHours && !pos.lastSellAlertAtMs;
+          if (shouldAlertLive || shouldAlertPreOpen) {
             pos.lastSellAlertAtMs = Date.now();
             const gainPct = round2(((pos.currentPrice - pos.entryPrice) / pos.entryPrice) * 100);
             const estNet = round2(
@@ -2233,7 +2280,7 @@ export class TradingEngine {
               reason: `Urgent Priority-5 SELL NOW alert sent for CNC ${pos.symbol} (${hitReason} @ ₹${pos.currentPrice}).`,
             });
             void sendTelegramAlert(
-              `🚨 SELL NOW IN UPSTOX APP (${hitReason})\n${pos.symbol} x ${pos.qty} shares (CNC)\nEntry: ₹${pos.entryPrice.toFixed(2)} -> LTP: ₹${pos.currentPrice.toFixed(2)} (${gainPct >= 0 ? '+' : ''}${gainPct.toFixed(2)}% | Est Net ${estNet >= 0 ? '+' : ''}₹${estNet.toFixed(0)})\nTrigger Level: ₹${(hitReason === 'TAKE_PROFIT' ? pos.takeProfit : activeStop).toFixed(2)}\nDDPI is OFF: open Upstox app, authorize CDSL TPIN & SELL all ${pos.qty} shares now!\n(Replies every 2m until sold or /ack ${pos.symbol})`
+              `🚨 ${inNseHours ? 'SELL NOW IN UPSTOX APP' : 'SELL TRIGGERED (FOR NEXT NSE OPEN)'} (${hitReason})\n${pos.symbol} x ${pos.qty} shares (CNC)\nEntry: ₹${pos.entryPrice.toFixed(2)} -> LTP: ₹${pos.currentPrice.toFixed(2)} (${gainPct >= 0 ? '+' : ''}${gainPct.toFixed(2)}% | Est Net ${estNet >= 0 ? '+' : ''}₹${estNet.toFixed(0)})\nTrigger Level: ₹${(hitReason === 'TAKE_PROFIT' ? pos.takeProfit : activeStop).toFixed(2)}\nDDPI is OFF: open Upstox app, authorize CDSL TPIN & SELL all ${pos.qty} shares now!\n(Repeats every 2m in live hours until sold or /ack ${pos.symbol})`
             );
           }
         } else {
@@ -2905,7 +2952,7 @@ export class TradingEngine {
         after.upstoxLiveBalanceInr !== null
           ? `₹${after.upstoxLiveBalanceInr.toLocaleString('en-IN')}`
           : 'Synced'
-      }\nStatus: ${after.status}`;
+      }\nStatus: ${after.status}\n${this.getLivePortfolioSummaryText()}`;
     }
 
     if (cmd === '/token') {
@@ -2928,7 +2975,7 @@ export class TradingEngine {
         after.upstoxLiveBalanceInr !== null
           ? `₹${after.upstoxLiveBalanceInr.toLocaleString('en-IN')}`
           : 'Synced'
-      }\nStatus: ${after.status}`;
+      }\nStatus: ${after.status}\n${this.getLivePortfolioSummaryText()}`;
     }
 
     if (cmd === '/pause') {
@@ -3082,6 +3129,9 @@ export class TradingEngine {
           if (syncRes.ok) {
             await this.warmUpUniverseIfNeeded(session.istDateStr);
           }
+        }
+        if (this.state.positions.length > 0) {
+          await this.manageOpenPositionsAndBreakers(false);
         }
         const prevStatus = this.state.status;
         if (this.state.status !== 'PAUSED' && this.state.status !== 'AWAITING_UPSTOX_TOKEN') {
