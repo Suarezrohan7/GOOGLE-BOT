@@ -1395,11 +1395,25 @@ export class TradingEngine {
       }
     }
 
+    if (holdingsRes && !holdingsRes.ok && holdingsRes.error) {
+      if (!this.state.upstoxAccountError) {
+        this.state.upstoxAccountError = holdingsRes.error;
+      }
+    }
+
     // Background warm-up of daily charts & Screener dossiers (memory-capped 2/tick)
     void this.warmNextScreenerDossierBatch();
 
     this.state.upstoxLastSyncAt = new Date().toISOString();
     this.persistState();
+
+    const accountFailure =
+      (!funds.ok && !fundsMaintenance ? funds.error : null) ||
+      (holdingsRes && !holdingsRes.ok ? holdingsRes.error : null) ||
+      this.state.upstoxAccountError;
+    if (accountFailure) {
+      return { ok: false, updatedCount: quoteRes.quotes.length, error: accountFailure };
+    }
     return { ok: true, updatedCount: quoteRes.quotes.length };
   }
 

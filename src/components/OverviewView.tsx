@@ -90,8 +90,9 @@ export function OverviewView({
         summary?: string;
         error?: string;
       };
-      if (!resp.ok || json.error) {
+      if (!resp.ok || !json.ok || json.error) {
         setTokenStatusMsg(json.error || 'Failed to connect Upstox token.');
+        await onSyncUpstox();
       } else {
         setTokenInput('');
         setTokenStatusMsg(json.summary || 'Upstox connected and holdings synced!');
@@ -251,7 +252,7 @@ export function OverviewView({
   return (
     <div className="space-y-4">
       {/* Status Banner for Token / Closed / Breaker States */}
-      {state.status !== 'RUNNING' && (
+      {(state.status !== 'RUNNING' || !state.upstoxConnected || Boolean(state.upstoxAccountError)) && (
         <div
           className={`rounded border px-4 py-3 space-y-3 ${
             state.status === 'DEADMAN_LOCK' || state.status === 'HALTED_DAILY_LOSS'
@@ -267,7 +268,7 @@ export function OverviewView({
                 {state.statusReason}
               </div>
             </div>
-            {state.status === 'AWAITING_UPSTOX_TOKEN' && state.upstoxOAuthConfigured && (
+            {!state.upstoxConnected && state.upstoxOAuthConfigured && (
               <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <a
                   href="/api/upstox/login"
@@ -281,12 +282,24 @@ export function OverviewView({
             )}
           </div>
 
-          {state.status === 'AWAITING_UPSTOX_TOKEN' && (
+          {!state.upstoxConnected && (
             <div className="pt-2 border-t border-amber-500/20 flex flex-col gap-2">
+              {state.upstoxAccountError && (
+                <div className="p-2.5 rounded bg-rose-950/70 border border-rose-500/40 text-xs text-rose-200 space-y-1">
+                  <div className="font-semibold font-mono">Upstox Sync Blocked: {state.upstoxAccountError}</div>
+                  {state.upstoxAccountError.toLowerCase().includes('static ip') && (
+                    <div className="text-[11px] text-rose-100/90">
+                      The Analytics Token blocks Portfolio &amp; Funds unless requested from a registered Static IP. In Upstox My Apps, switch to the{' '}
+                      <span className="font-mono text-white">Algo Trading</span> tab → open your app → generate/paste an Algo Trading access token below (or view live holdings from AWS via{' '}
+                      <span className="font-mono text-white">/holdings</span> on ntfy).
+                    </div>
+                  )}
+                </div>
+              )}
               <div className="flex flex-wrap items-center gap-2">
                 <input
                   type="password"
-                  placeholder="Paste Upstox Access Token (My Apps -> Generate Token) to view Holdings right here..."
+                  placeholder="Paste Upstox Access Token (Algo Trading tab -> Generate Token) to view Holdings right here..."
                   value={tokenInput}
                   onChange={(e) => setTokenInput(e.target.value)}
                   className="flex-1 min-w-[240px] px-3 py-1.5 text-xs font-mono bg-[#070B12] border border-amber-500/40 rounded text-slate-100 placeholder:text-slate-500"
@@ -301,13 +314,12 @@ export function OverviewView({
                 </button>
               </div>
               <div className="text-[11px] text-amber-200/80">
-                If 1-Tap OAuth gives <span className="font-mono">UDAPI100068</span>, open{' '}
-                <span className="font-mono text-amber-100">account.upstox.com/developer/apps</span>{' '}
-                → My App → <span className="font-mono text-amber-100">Generate Token</span> and paste it above (or add{' '}
+                Need a token? Open <span className="font-mono text-amber-100">account.upstox.com/developer/apps</span> →{' '}
+                <span className="font-mono text-amber-100">Algo Trading</span> tab → generate Access Token and paste above (or add{' '}
                 <span className="font-mono text-amber-100">
                   {typeof window !== 'undefined' ? `${window.location.origin}/api/upstox/callback` : '/api/upstox/callback'}
                 </span>{' '}
-                to Redirect URL).
+                to Redirect URL for 1-Tap OAuth).
               </div>
               {tokenStatusMsg && (
                 <div className="p-2 rounded bg-[#070B12] border border-slate-800 text-xs font-mono text-slate-200 whitespace-pre-line">
@@ -349,7 +361,9 @@ export function OverviewView({
                   <div className="mt-1.5 text-[11px] text-slate-400 leading-relaxed">
                     {state.upstoxConnected
                       ? 'Upstox Funds API sleeps 00:00–05:30 IST daily. Real ₹ balance auto-syncs at 05:30 IST (and every 3s live / 15s off-hours).'
-                      : 'Approve WhatsApp/Upstox token prompt to pull live Upstox ₹ balance.'}
+                      : state.upstoxAccountError
+                        ? state.upstoxAccountError
+                        : 'Paste your Algo Trading Upstox token above to pull live ₹ balance & Demat holdings.'}
                   </div>
                 </>
               ) : (

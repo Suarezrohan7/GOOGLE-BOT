@@ -401,14 +401,29 @@ async function startServer(): Promise<void> {
       saveUpstoxAccessToken(cleanToken);
     }
     const wasPaused = engine.getSnapshot().status === 'PAUSED';
-    engine.markTokenApprovedToday();
     const syncRes = await engine.syncUpstoxAccountAndQuotes();
-    if (!wasPaused && syncRes.ok) {
-      engine.resumeAutonomous();
+    let finalError = syncRes.error;
+    if (syncRes.ok) {
+      engine.markTokenApprovedToday();
+      if (!wasPaused) {
+        engine.resumeAutonomous();
+      }
+    } else if (finalError && finalError.toLowerCase().includes('static ip')) {
+      let outboundIp = '';
+      try {
+        const ipRes = await fetch('https://api.ipify.org', { signal: AbortSignal.timeout(2500) });
+        if (ipRes.ok) outboundIp = (await ipRes.text()).trim();
+      } catch {
+        // ignore IP lookup failure
+      }
+      finalError =
+        `${finalError} (Upstox Analytics Tokens lock Portfolio/Funds to a whitelisted Static IP. ` +
+        `Use the Algo Trading tab -> Generate Token instead` +
+        `${outboundIp ? `, or whitelist preview IP ${outboundIp} as Secondary Static IP` : ''}.)`;
     }
     res.json({
       ok: syncRes.ok,
-      error: syncRes.error,
+      error: finalError,
       summary: engine.getLivePortfolioSummaryText(),
       state: engine.getSnapshot(),
     });
